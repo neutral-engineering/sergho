@@ -5,9 +5,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/neutral-engineering/sergho/main/install.sh | sh
 #
 # Environment:
-#   SERGHO_VERSION      release tag to install, e.g. v0.0.1, or "tip" for the
-#                       newest build of main (default: latest release; on
-#                       macOS, main)
+#   SERGHO_VERSION      release tag to install, e.g. v0.0.2, or "tip" for the
+#                       newest build of main (default: latest release)
 #   SERGHO_INSTALL_DIR  where to put the binary (default: ~/.local/bin);
 #                       INSTALL_DIR is honoured too
 #   SERGHO_ASSET        release asset to use instead of the detected one,
@@ -28,6 +27,21 @@ fetch() {
     die "download failed: $1"
 }
 
+# Resolve the same release as Linux's /releases/latest/download URL without
+# requiring a JSON parser or an authenticated GitHub API request.
+latest_release() {
+  release_url="$(curl -fsSLI --proto '=https' --tlsv1.2 \
+    -o /dev/null -w '%{url_effective}' \
+    "https://github.com/$REPO/releases/latest")" ||
+    die "could not determine the latest release"
+  case "$release_url" in
+    "https://github.com/$REPO/releases/tag/"?*)
+      printf '%s\n' "${release_url##*/}"
+      ;;
+    *) die "could not determine the latest release" ;;
+  esac
+}
+
 # Copy then rename, so a running sergho is replaced atomically.
 install_bin() {
   mkdir -p "$install_dir"
@@ -39,17 +53,19 @@ install_bin() {
 }
 
 # Clones with git because cargo cannot fetch the repository's SHA-256 objects.
-# latest builds main: no release has macOS support yet.
 build_macos() {
+  need curl
   need git
   need cargo
   need cmake
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT INT TERM
   case "$version" in
-    latest) ref="main" ;;
+    latest) ref="$(latest_release)" ;;
     *) ref="$version" ;;
   esac
+  [ "$ref" != "v0.0.1" ] ||
+    die "macOS requires v0.0.2 or newer; $ref has no macOS support"
   say "Building sergho from source ($ref); this takes several minutes"
   git clone --quiet --depth 1 --branch "$ref" \
     "https://github.com/$REPO" "$tmp/src" ||

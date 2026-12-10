@@ -72,15 +72,18 @@ Prebuilt binaries for Linux are attached to each
 curl -fsSL https://raw.githubusercontent.com/neutral-engineering/sergho/main/install.sh | sh
 ```
 
-The script downloads the latest release for your machine, checks its SHA-256
-and puts `sergho` in `~/.local/bin`. Set `SERGHO_INSTALL_DIR` to install
-somewhere else, or `SERGHO_VERSION=v0.0.1` to pick a release.
+The script installs the latest published release in `~/.local/bin` by default.
+On Linux it downloads a prebuilt binary and checks its SHA-256.
+Set `SERGHO_INSTALL_DIR` to install somewhere else, or
+`SERGHO_VERSION=v0.0.2` to pick a specific release.
 `SERGHO_VERSION=tip` installs the newest build of `main`, which is rebuilt on
 every push and may be broken.
 
-No macOS binaries are published. On macOS the script builds `main` (or the
-`SERGHO_VERSION` tag) with `cargo install` instead, so it needs the
-[build tools](#build-from-source) and takes several minutes.
+No macOS binaries are published. On macOS the script resolves the latest
+release tag and builds it with `cargo install`, so it needs the
+[build tools](#build-from-source) and takes several minutes. A specified
+`SERGHO_VERSION` tag is built instead. macOS requires v0.0.2 or newer;
+the installer reports an error if the selected release is v0.0.1.
 
 | Asset | Built on | Notes |
 |---|---|---|

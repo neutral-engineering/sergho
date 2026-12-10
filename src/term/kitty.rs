@@ -1,6 +1,7 @@
-use std::fs::{self, File, OpenOptions};
+use std::ffi::CString;
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -71,9 +72,9 @@ pub struct KittyRenderer {
   pub cell_px: (u32, u32),
   pub image_id: u32,
   out: BufWriter<File>,
-  /// "/sergho-{pid}-{token}". Frame files are /dev/shm{shm_prefix}-{0..3}; the
-  /// random
-  /// token keeps other users from predicting their names.
+  /// "/sergho-{pid}-{token}". Frames are POSIX shm objects
+  /// {shm_prefix}-{0..3}; the random token keeps other users from predicting
+  /// their names. macOS caps shm names at 31 bytes (PSHMNAMLEN).
   shm_prefix: String,
   shm_seq: usize,
   initialized: bool,
@@ -87,7 +88,7 @@ impl KittyRenderer {
     tty: File,
     placement: Placement,
   ) -> io::Result<Self> {
-    let mut token = [0u8; 8];
+    let mut token = [0u8; 4];
     File::open("/dev/urandom")?.read_exact(&mut token)?;
     Ok(Self {
       placement,
@@ -96,9 +97,9 @@ impl KittyRenderer {
       image_id,
       out: BufWriter::new(tty),
       shm_prefix: format!(
-        "/sergho-{}-{:016x}",
+        "/sergho-{}-{:08x}",
         std::process::id(),
-        u64::from_ne_bytes(token)
+        u32::from_ne_bytes(token)
       ),
       shm_seq: 0,
       initialized: false,
@@ -109,24 +110,73 @@ impl KittyRenderer {
     format!("{}-{}", self.shm_prefix, k % 4)
   }
 
-  /// Write `pixels` to the next frame file, readable only by us, and return its
-  /// shm name.
-  fn write_frame_file(&mut self, pixels: &[u8]) -> io::Result<String> {
+  /// Write `pixels` to the next frame's shm object, readable only by us, and
+  /// return its shm name.
+  ///
+  /// Goes through mmap because macOS shm objects reject write(2).
+  fn write_frame(&mut self, pixels: &[u8]) -> io::Result<String> {
     let name = self.shm_name(self.shm_seq);
     self.shm_seq += 1;
-    let path = format!("/dev/shm{name}");
-    // Our file from four frames ago, if the terminal has not unlinked it yet
-    let _ = fs::remove_file(&path);
-    OpenOptions::new()
-      .write(true)
-      .create_new(true)
-      .mode(0o600)
-      .open(&path)?
-      .write_all(pixels)?;
+    let c_name = CString::new(name.as_str())?;
+    // Our object from four frames ago, if the terminal has not unlinked it yet
+    // SAFETY: c_name is a valid NUL-terminated string.
+    unsafe { libc::shm_unlink(c_name.as_ptr()) };
+    // SAFETY: as above.
+    let fd = unsafe {
+      libc::shm_open(
+        c_name.as_ptr(),
+        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+        0o600,
+      )
+    };
+    if fd < 0 {
+      return Err(io::Error::last_os_error());
+    }
+    // SAFETY: shm_open just returned this fd and nothing else owns it.
+    let file = unsafe { File::from_raw_fd(fd) };
+    // A new object is already empty, and macOS allows only one ftruncate.
+    if pixels.is_empty() {
+      return Ok(name);
+    }
+    // tmpfs allocates lazily: reserve the pages now, so a full /dev/shm is an
+    // error here rather than SIGBUS in the copy below. macOS has no
+    // posix_fallocate, and its ftruncate allocates up front.
+    #[cfg(target_os = "linux")]
+    {
+      // SAFETY: fd is open and owned by `file`.
+      let rc =
+        unsafe { libc::posix_fallocate(fd, 0, pixels.len() as libc::off_t) };
+      if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+      }
+    }
+    #[cfg(not(target_os = "linux"))]
+    file.set_len(pixels.len() as u64)?;
+    // SAFETY: the object was just sized to pixels.len(), and the mapping is
+    // only written through within that length before munmap.
+    unsafe {
+      let map = libc::mmap(
+        std::ptr::null_mut(),
+        pixels.len(),
+        libc::PROT_WRITE,
+        libc::MAP_SHARED,
+        file.as_raw_fd(),
+        0,
+      );
+      if map == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+      }
+      std::ptr::copy_nonoverlapping(
+        pixels.as_ptr(),
+        map.cast::<u8>(),
+        pixels.len(),
+      );
+      libc::munmap(map, pixels.len());
+    }
     Ok(name)
   }
 
-  /// Transmit the frame file `name` (`w` by `h` RGBA pixels) and place it,
+  /// Transmit the frame `name` (`w` by `h` RGBA pixels) and place it,
   /// in one command, so the terminal never shows the image id without a
   /// placement. Reusing the image id and placement id replaces the previous
   /// frame.
@@ -185,7 +235,7 @@ impl PageRenderer for KittyRenderer {
     if self.placement == Placement::Placeholder {
       let w = area.width as u32 * cell_px.0;
       let h = area.height as u32 * cell_px.1;
-      let name = self.write_frame_file(&vec![0u8; (w * h * 4) as usize])?;
+      let name = self.write_frame(&vec![0u8; (w * h * 4) as usize])?;
       self.transmit_and_place(&name, w, h)?;
     }
     self.out.flush()?;
@@ -203,7 +253,7 @@ impl PageRenderer for KittyRenderer {
       );
     }
 
-    let name = self.write_frame_file(frame.as_raw())?;
+    let name = self.write_frame(frame.as_raw())?;
     self.transmit_and_place(&name, expected_w, expected_h)?;
     self.out.flush()?;
     Ok(())
@@ -256,7 +306,10 @@ impl Drop for KittyRenderer {
     }
 
     for k in 0..4 {
-      let _ = fs::remove_file(format!("/dev/shm{}", self.shm_name(k)));
+      if let Ok(c_name) = CString::new(self.shm_name(k)) {
+        // SAFETY: c_name is a valid NUL-terminated string.
+        unsafe { libc::shm_unlink(c_name.as_ptr()) };
+      }
     }
   }
 }
@@ -265,6 +318,7 @@ impl Drop for KittyRenderer {
 mod tests {
   use super::*;
   use ratatui::text::Span;
+  use std::fs;
 
   #[test]
   fn test_placeholder_cell_width_and_combining() {
@@ -324,6 +378,35 @@ mod tests {
     let placed = "\x1b_Ga=T,i=1,p=1,U=1,c=4,r=2,f=32,s=8,v=6,t=s,q=2;";
     assert_eq!(written.matches(placed).count(), 3);
     assert!(!written.contains("a=t,") && !written.contains("a=p,"));
+  }
+
+  #[test]
+  fn test_frame_bytes_reach_shared_memory() {
+    let null = File::options().write(true).open("/dev/null").unwrap();
+    let mut renderer = KittyRenderer::new(1, null, Placement::Direct).unwrap();
+    let pixels: Vec<u8> = (0..=255).collect();
+    let name = renderer.write_frame(&pixels).unwrap();
+
+    let c_name = CString::new(name).unwrap();
+    let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+    assert!(fd >= 0, "shm_open: {}", io::Error::last_os_error());
+    let file = unsafe { File::from_raw_fd(fd) };
+    let read = unsafe {
+      let map = libc::mmap(
+        std::ptr::null_mut(),
+        pixels.len(),
+        libc::PROT_READ,
+        libc::MAP_SHARED,
+        file.as_raw_fd(),
+        0,
+      );
+      assert_ne!(map, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+      let read =
+        std::slice::from_raw_parts(map.cast::<u8>(), pixels.len()).to_vec();
+      libc::munmap(map, pixels.len());
+      read
+    };
+    assert_eq!(read, pixels);
   }
 
   #[test]

@@ -1,15 +1,17 @@
 #!/bin/sh
 # sergho installer: downloads a prebuilt Linux binary from GitHub releases.
+# On macOS, where no binaries are published, it builds one with cargo.
 #
 #   curl -fsSL https://raw.githubusercontent.com/neutral-engineering/sergho/main/install.sh | sh
 #
 # Environment:
 #   SERGHO_VERSION      release tag to install, e.g. v0.0.1, or "tip" for the
-#                       newest build of main (default: latest release)
+#                       newest build of main (default: latest release; on
+#                       macOS, main)
 #   SERGHO_INSTALL_DIR  where to put the binary (default: ~/.local/bin);
 #                       INSTALL_DIR is honoured too
 #   SERGHO_ASSET        release asset to use instead of the detected one,
-#                       e.g. sergho-x86_64-unknown-linux-gnu
+#                       e.g. sergho-x86_64-unknown-linux-gnu (Linux only)
 
 set -eu
 
@@ -26,15 +28,68 @@ fetch() {
     die "download failed: $1"
 }
 
+# Copy then rename, so a running sergho is replaced atomically.
+install_bin() {
+  mkdir -p "$install_dir"
+  cp "$1" "$install_dir/.sergho.new"
+  chmod 755 "$install_dir/.sergho.new"
+  mv -f "$install_dir/.sergho.new" "$install_dir/sergho"
+  say "Installed $install_dir/sergho"
+  "$install_dir/sergho" --version 2>/dev/null || true
+}
+
+# Clones with git because cargo cannot fetch the repository's SHA-256 objects.
+# latest builds main: no release has macOS support yet.
+build_macos() {
+  need git
+  need cargo
+  need cmake
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+  case "$version" in
+    latest) ref="main" ;;
+    *) ref="$version" ;;
+  esac
+  say "Building sergho from source ($ref); this takes several minutes"
+  git clone --quiet --depth 1 --branch "$ref" \
+    "https://github.com/$REPO" "$tmp/src" ||
+    die "could not clone $ref"
+  cargo install --locked --root "$tmp" --path "$tmp/src" ||
+    die "build failed; see 'build from source' in the README"
+  install_bin "$tmp/bin/sergho"
+}
+
 main() {
-  need curl
-  need tar
   need uname
   need mktemp
 
+  version="${SERGHO_VERSION:-latest}"
+  install_dir="${SERGHO_INSTALL_DIR:-${INSTALL_DIR:-$HOME/.local/bin}}"
+
   os="$(uname -s)"
-  [ "$os" = "Linux" ] ||
-    die "only Linux binaries are published (this is $os); build from source"
+  case "$os" in
+    Linux) install_linux ;;
+    Darwin) build_macos ;;
+    *) die "no prebuilt binary for $os; build from source instead" ;;
+  esac
+
+  case ":$PATH:" in
+    *":$install_dir:"*) ;;
+    *)
+      say ""
+      say "$install_dir is not on your PATH. Add it, for example:"
+      say "  export PATH=\"$install_dir:\$PATH\""
+      ;;
+  esac
+
+  say ""
+  say "sergho draws into Ghostty. Run it from a Ghostty window, not tmux:"
+  say "  sergho"
+}
+
+install_linux() {
+  need curl
+  need tar
 
   arch="$(uname -m)"
   case "$arch" in
@@ -48,8 +103,6 @@ main() {
   fi
   name="${SERGHO_ASSET:-$name}"
 
-  version="${SERGHO_VERSION:-latest}"
-  install_dir="${SERGHO_INSTALL_DIR:-${INSTALL_DIR:-$HOME/.local/bin}}"
   if [ "$version" = "latest" ]; then
     base="https://github.com/$REPO/releases/latest/download"
   else
@@ -74,13 +127,7 @@ main() {
   fi
 
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
-  mkdir -p "$install_dir"
-  # Copy then rename, so a running sergho is replaced atomically.
-  cp "$tmp/$name/sergho" "$install_dir/.sergho.new"
-  chmod 755 "$install_dir/.sergho.new"
-  mv -f "$install_dir/.sergho.new" "$install_dir/sergho"
-  say "Installed $install_dir/sergho"
-  "$install_dir/sergho" --version 2>/dev/null || true
+  install_bin "$tmp/$name/sergho"
 
   if command -v ldd >/dev/null 2>&1; then
     missing="$(ldd "$install_dir/sergho" 2>&1 | grep 'not found' || true)"
@@ -92,19 +139,6 @@ main() {
       say "The generic builds also need glibc 2.39 or newer."
     fi
   fi
-
-  case ":$PATH:" in
-    *":$install_dir:"*) ;;
-    *)
-      say ""
-      say "$install_dir is not on your PATH. Add it, for example:"
-      say "  export PATH=\"$install_dir:\$PATH\""
-      ;;
-  esac
-
-  say ""
-  say "sergho draws into Ghostty. Run it from a Ghostty window, not tmux:"
-  say "  sergho"
 }
 
 main "$@"

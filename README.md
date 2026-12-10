@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/neutral-engineering/sergho/main/ins
 sergho
 ```
 
-linux only, and it wants a ghostty window: see [requirements](#requirements)
+linux and macos, and it wants a ghostty window: see [requirements](#requirements)
 and [install](#install).
 
 
@@ -47,15 +47,16 @@ would mind a hostile page getting at.
 
 # requirements
 
-- Linux, x86_64 or aarch64.
+- Linux, x86_64 or aarch64, or macOS. Tested on macOS 15 on Apple silicon.
 - Ghostty, in a plain window. Tested with Ghostty 1.4.0. WezTerm is
   experimental. sergho refuses other terminals unless you pass
   `--graphics direct` or `--graphics kitty`, and always refuses tmux; a
   renderer for those is planned.
 - sergho and Ghostty on the same machine. Frames are handed over through
-  `/dev/shm`, so it does not work over SSH.
-- Mesa's EGL libraries. Servo paints in software (llvmpipe); no GPU needed.
-- fontconfig and some fonts.
+  shared memory, so it does not work over SSH.
+- On Linux, Mesa's EGL libraries. Servo paints in software (llvmpipe); no GPU
+  needed. macOS needs nothing extra.
+- On Linux, fontconfig and some fonts.
 
 | Distro | Runtime packages |
 |---|---|
@@ -77,6 +78,10 @@ somewhere else, or `SERGHO_VERSION=v0.0.1` to pick a release.
 `SERGHO_VERSION=tip` installs the newest build of `main`, which is rebuilt on
 every push and may be broken.
 
+No macOS binaries are published. On macOS the script builds `main` (or the
+`SERGHO_VERSION` tag) with `cargo install` instead, so it needs the
+[build tools](#build-from-source) and takes several minutes.
+
 | Asset | Built on | Notes |
 |---|---|---|
 | `sergho-x86_64-unknown-linux-gnu` | Ubuntu 24.04 | needs glibc 2.39 or newer |
@@ -89,10 +94,11 @@ The binary is about 130 MB: it contains all of Servo and SpiderMonkey.
 
 You need a recent stable Rust (1.89 or newer) and a few system packages:
 
-| Distro | Build packages |
+| Platform | Build packages |
 |---|---|
 | Arch | `base-devel cmake python clang curl fontconfig` |
 | Debian / Ubuntu | `build-essential cmake pkg-config python3 libclang-dev curl libfontconfig1-dev` |
+| macOS | Xcode or its Command Line Tools, and `cmake` (e.g. from Homebrew) |
 
 ```sh
 git clone https://github.com/neutral-engineering/sergho
@@ -101,10 +107,10 @@ cargo build --release --locked
 ./target/release/sergho
 ```
 
-Or straight into `~/.cargo/bin`:
+Or, from the clone, straight into `~/.cargo/bin`:
 
 ```sh
-cargo install --locked --git https://github.com/neutral-engineering/sergho
+cargo install --locked --path .
 ```
 
 Keep `--locked`. Servo 0.5 depends on pre-release crypto crates, and a fresh

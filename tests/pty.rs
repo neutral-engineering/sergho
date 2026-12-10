@@ -4,7 +4,9 @@
 //! Ghostty window
 //! does, so sergho gets past the Ghostty gate and runs its interactive loop.
 
-use std::fs::{self, File};
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -63,7 +65,7 @@ struct Finished {
 
 impl Sergho {
   fn spawn(panic_test: bool) -> Self {
-    let size = libc::winsize {
+    let mut size = libc::winsize {
       ws_row: ROWS,
       ws_col: COLS,
       ws_xpixel: COLS * CELL_W,
@@ -75,8 +77,8 @@ impl Sergho {
         &mut master,
         &mut slave,
         std::ptr::null_mut(),
-        std::ptr::null(),
-        &size,
+        std::ptr::null_mut(),
+        &raw mut size,
       )
     };
     assert_eq!(rc, 0, "openpty: {}", io::Error::last_os_error());
@@ -109,7 +111,7 @@ impl Sergho {
         // Make the pty the controlling terminal, as in a terminal window:
         // crossterm
         // opens /dev/tty to read the window size.
-        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+        if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
           return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -315,12 +317,24 @@ fn kitty_reply(body: &[u8], screen: &mut Screen, out: &mut Vec<u8>) {
   } else if (has("a=T") || has("a=t")) && has("t=s") {
     let name =
       String::from_utf8_lossy(&B64.decode(payload).unwrap()).into_owned();
-    if let Ok(meta) = fs::metadata(format!("/dev/shm{name}")) {
+    if let Ok(meta) = open_shm(&name).and_then(|f| f.metadata()) {
       let mode = meta.permissions().mode() & 0o777;
       screen.frame_modes.push((name.clone(), mode));
     }
     screen.frames.push(name);
   }
+}
+
+/// Open the shm object `name` read-only. macOS has no /dev/shm to look in.
+fn open_shm(name: &str) -> io::Result<File> {
+  let c_name = CString::new(name)?;
+  // SAFETY: c_name is a valid NUL-terminated string.
+  let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+  if fd < 0 {
+    return Err(io::Error::last_os_error());
+  }
+  // SAFETY: shm_open just returned this fd and nothing else owns it.
+  Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -389,21 +403,41 @@ fn assert_restored_once(bytes: &[u8]) {
   }
 }
 
+/// macOS cannot list shm objects, so for every renderer that transmitted a
+/// frame this probes the four names it rotates through, "{prefix}-0" to
+/// "{prefix}-3", which also covers names created but never transmitted. Linux
+/// can list them.
 fn assert_no_frame_files(run: &Finished) {
+  assert!(!run.screen.frames.is_empty(), "no Kitty frame was sent");
+  let mut prefixes = BTreeSet::new();
   for name in &run.screen.frames {
+    let prefix = name.rsplit_once('-').unwrap().0;
     assert!(
-      !Path::new(&format!("/dev/shm{name}")).exists(),
-      "{name} left in /dev/shm"
+      prefix.starts_with(&format!("/sergho-{}-", run.pid)),
+      "unexpected frame name {name}"
     );
+    prefixes.insert(prefix);
   }
-  let prefix = format!("sergho-{}-", run.pid);
-  let left: Vec<String> = fs::read_dir("/dev/shm")
-    .unwrap()
-    .filter_map(|e| e.ok())
-    .map(|e| e.file_name().to_string_lossy().into_owned())
-    .filter(|name| name.starts_with(&prefix))
-    .collect();
-  assert!(left.is_empty(), "frame files left in /dev/shm: {left:?}");
+  for name in prefixes
+    .into_iter()
+    .flat_map(|prefix| (0..4).map(move |k| format!("{prefix}-{k}")))
+  {
+    match open_shm(&name) {
+      Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+      other => panic!("{name} left behind: {other:?}"),
+    }
+  }
+  #[cfg(target_os = "linux")]
+  {
+    let prefix = format!("sergho-{}-", run.pid);
+    let left: Vec<String> = std::fs::read_dir("/dev/shm")
+      .unwrap()
+      .filter_map(|e| e.ok())
+      .map(|e| e.file_name().to_string_lossy().into_owned())
+      .filter(|name| name.starts_with(&prefix))
+      .collect();
+    assert!(left.is_empty(), "frame files left in /dev/shm: {left:?}");
+  }
 }
 
 #[test]

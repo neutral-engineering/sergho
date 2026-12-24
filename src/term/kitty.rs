@@ -273,6 +273,7 @@ impl PageRenderer for KittyRenderer {
     let fg = Color::Indexed(self.image_id as u8);
     let style = Style::default().fg(fg);
 
+    let mut sym = String::with_capacity(16);
     for r in 0..area.height {
       let row_char = if (r as usize) < DIACRITICS.len() {
         char::from_u32(DIACRITICS[r as usize]).unwrap_or('\u{0305}')
@@ -281,7 +282,7 @@ impl PageRenderer for KittyRenderer {
       };
 
       for c in 0..area.width {
-        let mut sym = String::with_capacity(8);
+        sym.clear();
         sym.push(PLACEHOLDER);
         sym.push(row_char);
         if (c as usize) < DIACRITICS.len() {

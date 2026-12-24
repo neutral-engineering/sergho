@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SERGHO-INPUT-READY</title>
+</head>
+<body>
+<input type="checkbox">
+<input id="field">
+<a href="inject.html" target="_blank">next</a>
+<script>
+// Enter puts the field's value in the title, which sergho shows.
+const field = document.getElementById('field');
+field.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  document.title = `<${field.value}>`;
+  field.value = '';
+});
+</script>
+</body>
+</html>

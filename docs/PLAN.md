@@ -52,8 +52,8 @@ nothing to "implement". What we do instead:
 
 ```
 main loop (main thread)
-  crossterm poll(~8ms) -> input::translate -> ServoHost::send_*
-  ServoHost::pump()  -> Option<new RGBA frame>
+  poll(tty, Servo waker) -> input::translate -> ServoHost::send_*
+  ServoHost::spin(), then render() at most --fps times a second
   ui::draw (ratatui chrome) + renderer.draw(frame, page_area)
 ```
 
@@ -63,7 +63,7 @@ Modules for milestone 1:
   `frame() -> Option<&RgbaImage>`, `resize`, `load`, `reload`, `go_back`,
   `send_key`, `send_char`, `send_mouse`, `scroll_by_rows`, `scroll_to_top/bottom`,
   `set_page_zoom`. Delegate implements only `notify_new_frame_ready`
-  (calls `webview.paint()`, sets dirty) and `notify_crashed`. Holds no `Rc`
+  (sets dirty; `render()` paints) and `notify_crashed`. Holds no `Rc`
   cycle. A full sketch with file:line references is in
   `research/servo-embedding.md` section 9.
 - `term::caps` — capability probe at startup, every step with a timeout,

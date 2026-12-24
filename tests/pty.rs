@@ -64,7 +64,7 @@ struct Finished {
 }
 
 impl Sergho {
-  fn spawn(panic_test: bool) -> Self {
+  fn spawn(fixture: &str, panic_test: bool) -> Self {
     let mut size = libc::winsize {
       ws_row: ROWS,
       ws_col: COLS,
@@ -91,8 +91,9 @@ impl Sergho {
       unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
 
-    let fixture =
-      Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inject.html");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("tests/fixtures")
+      .join(fixture);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sergho"));
     cmd
       .arg(format!("file://{}", fixture.display()))
@@ -366,7 +367,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 fn run(panic_test: bool) -> Finished {
   let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-  let mut sergho = Sergho::spawn(panic_test);
+  let mut sergho = Sergho::spawn("inject.html", panic_test);
   if !panic_test {
     sergho.wait_until("the fixture's title and a page frame", |s| {
       find(&s.bytes, READY_TITLE).is_some() && s.frames.len() >= 2
@@ -473,6 +474,48 @@ fn quit_restores_the_terminal_and_removes_frame_files() {
     assert_eq!(*mode, 0o600, "{name} has mode {mode:o}");
   }
   assert_no_frame_files(run);
+}
+
+/// Every burst of keys is sent in one write, so the later ones arrive before
+/// the page has reacted to the first. None of them may run as a binding: "query"
+/// starts with the one for quitting.
+#[test]
+fn keys_typed_ahead_reach_what_they_were_meant_for() {
+  let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+  let mut sergho = Sergho::spawn("input.html", false);
+  sergho.wait_until("the fixture's title and a page frame", |s| {
+    find(&s.bytes, b"SERGHO-INPUT-READY").is_some() && s.frames.len() >= 2
+  });
+  sergho.send(b"iquery\r");
+  sergho.wait_until("the typed text", |s| find(&s.bytes, b"<query>").is_some());
+  sergho.send(b"\x1b[200~PASTED TEXT\x1b[201~\r");
+  // Only changed cells are drawn again, so the "<" is not repeated.
+  sergho.wait_until("the pasted text", |s| {
+    find(&s.bytes, b"PASTED TEXT>").is_some()
+  });
+  sergho.send(b"\x1b");
+  sergho.wait_until("normal mode", |s| {
+    rfind(&s.bytes, b"NORMAL") > rfind(&s.bytes, b"INSERT")
+  });
+  // The third hint is the target=_blank link.
+  sergho.send(b"fd");
+  sergho
+    .wait_until("the linked page", |s| find(&s.bytes, READY_TITLE).is_some());
+  sergho.send(b"q");
+  let run = sergho.finish();
+  assert!(run.status.success(), "sergho exited with {}", run.status);
+}
+
+#[test]
+fn hangup_removes_frame_files() {
+  let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+  let mut sergho = Sergho::spawn("inject.html", false);
+  sergho.wait_until("a page frame", |s| s.frames.len() >= 2);
+  // SAFETY: the child has not been waited for, so the pid is still its own.
+  unsafe { libc::kill(sergho.child.id() as i32, libc::SIGHUP) };
+  let run = sergho.finish();
+  assert!(run.status.success(), "sergho exited with {}", run.status);
+  assert_no_frame_files(&run);
 }
 
 #[test]

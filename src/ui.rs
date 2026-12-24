@@ -85,6 +85,42 @@ impl CommandPrompt {
     self.cursor = 0;
   }
 
+  pub fn clear_to_end(&mut self) {
+    let byte_idx = self.char_to_byte(self.cursor);
+    self.buffer.truncate(byte_idx);
+  }
+
+  /// Delete back to the start of the word before the cursor. URL punctuation
+  /// separates words.
+  pub fn delete_word(&mut self) {
+    let end = self.char_to_byte(self.cursor);
+    let before = &self.buffer[..end];
+    let start = before
+      .trim_end_matches(|c: char| !c.is_alphanumeric())
+      .trim_end_matches(char::is_alphanumeric)
+      .len();
+    self.cursor -= before[start..].chars().count();
+    self.buffer.drain(start..end);
+  }
+
+  /// The part of the text to show in `width` columns so that the cursor stays
+  /// visible, and the cursor's column in it.
+  fn visible(&self, width: u16) -> (&str, u16) {
+    let end = self.char_to_byte(self.cursor);
+    // The cursor takes a column of its own at the end of the text.
+    let room = usize::from(width.saturating_sub(1));
+    let (mut start, mut column) = (end, 0);
+    for (idx, c) in self.buffer[..end].char_indices().rev() {
+      let w = Span::raw(c.encode_utf8(&mut [0; 4]) as &str).width();
+      if column + w > room {
+        break;
+      }
+      column += w;
+      start = idx;
+    }
+    (&self.buffer[start..], column as u16)
+  }
+
   pub fn cursor_left(&mut self) {
     self.cursor = self.cursor.saturating_sub(1);
   }
@@ -120,6 +156,8 @@ pub struct UiState {
   pub active_hints: Vec<String>,
   pub status_msg: Option<(String, Instant)>,
   pub url: String,
+  /// The address the user asked for, until Servo gets there.
+  pub loading_url: Option<String>,
   pub title: String,
   pub load_status: Option<LoadStatus>,
   pub zoom: f32,
@@ -136,6 +174,7 @@ impl UiState {
       active_hints: Vec::new(),
       status_msg: None,
       url: url.to_string(),
+      loading_url: None,
       title: String::new(),
       load_status: None,
       zoom: 1.0,
@@ -147,6 +186,29 @@ impl UiState {
   pub fn set_status(&mut self, msg: impl Into<String>) {
     self.status_msg = Some((msg.into(), Instant::now()));
     self.dirty = true;
+  }
+
+  /// The address in the URL bar.
+  pub fn shown_url(&self) -> &str {
+    self.loading_url.as_deref().unwrap_or(&self.url)
+  }
+
+  /// Open the prompt to edit the current address.
+  pub fn edit_url(&mut self) {
+    let url = self.shown_url().to_string();
+    self.prompt.set(&url);
+    self.mode = AppMode::Command;
+    self.dirty = true;
+  }
+
+  /// Leave hints mode, if in it, and forget the hints.
+  pub fn reset_hints(&mut self) {
+    if self.mode == AppMode::Hints {
+      self.mode = AppMode::Normal;
+    }
+    self.hint_input.clear();
+    self.active_hints.clear();
+    self.clear_status();
   }
 
   pub fn clear_status(&mut self) {
@@ -181,10 +243,10 @@ pub fn draw_ui<R: PageRenderer>(
     None => Span::styled(" [----] ", Style::default().fg(MUTED)),
   };
   let url_span = Span::styled(
-    &state.url,
+    state.shown_url(),
     Style::default().fg(PAPER).add_modifier(Modifier::BOLD),
   );
-  let title_span = if !state.title.is_empty() {
+  let title_span = if state.loading_url.is_none() && !state.title.is_empty() {
     Span::styled(format!(" - {}", state.title), Style::default().fg(MUTED))
   } else {
     Span::raw("")
@@ -203,14 +265,14 @@ pub fn draw_ui<R: PageRenderer>(
         ":open ",
         Style::default().fg(GOLD).add_modifier(Modifier::BOLD),
       );
-      let prompt_text =
-        Span::styled(&state.prompt.buffer, Style::default().fg(PAPER));
+      let (text, column) =
+        state.prompt.visible(status_area.width.saturating_sub(6));
+      let prompt_text = Span::styled(text, Style::default().fg(PAPER));
       let line = Line::from(vec![prompt_prefix, prompt_text]);
       f.render_widget(Paragraph::new(line).style(bar()), status_area);
 
       // Position cursor inside prompt
-      let cursor = u16::try_from(state.prompt.cursor).unwrap_or(u16::MAX);
-      let cursor_x = status_area.x.saturating_add(6).saturating_add(cursor);
+      let cursor_x = status_area.x.saturating_add(6).saturating_add(column);
       f.set_cursor_position(Position::new(
         cursor_x.min(status_area.right().saturating_sub(1)),
         status_area.y,
@@ -376,6 +438,40 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn test_prompt_scrolls_to_keep_the_cursor_visible() {
+    let mut p = CommandPrompt::new();
+    p.set("abcdefgh");
+    assert_eq!(p.visible(20), ("abcdefgh", 8));
+    assert_eq!(p.visible(5), ("efgh", 4));
+    p.cursor_home();
+    assert_eq!(p.visible(5), ("abcdefgh", 0));
+    // Wide characters take two columns.
+    p.set("日本語");
+    assert_eq!(p.visible(20), ("日本語", 6));
+    assert_eq!(p.visible(4), ("語", 2));
+    assert_eq!(p.visible(0), ("", 0));
+  }
+
+  #[test]
+  fn test_prompt_word_and_line_deletion() {
+    let mut p = CommandPrompt::new();
+    p.set("https://example.com/añb/");
+    p.delete_word();
+    assert_eq!(p.buffer, "https://example.com/");
+    p.delete_word();
+    assert_eq!((p.buffer.as_str(), p.cursor), ("https://example.", 16));
+    for _ in 0..3 {
+      p.delete_word();
+    }
+    assert_eq!((p.buffer.as_str(), p.cursor), ("", 0));
+
+    p.set("abcd");
+    p.cursor_left();
+    p.clear_to_end();
+    assert_eq!((p.buffer.as_str(), p.cursor), ("abc", 3));
   }
 
   #[test]

@@ -25,22 +25,13 @@ impl Caps {
   pub fn probe(tty: &File) -> io::Result<Self> {
     let mut t = ProbeTerm::new(tty);
 
-    // 1. XTVERSION: CSI > 0 q
-    t.take();
-    t.write(b"\x1b[>0q");
-    t.flush()?;
-    let version =
-      if t.read_until(Duration::from_millis(800), |b| b.ends_with(b"\x1b\\")) {
-        let buf = t.take();
-        let s = String::from_utf8_lossy(&buf);
-        s.split('|')
-          .nth(1)
-          .map(|v| v.trim_end_matches("\x1b\\").to_string())
-          .unwrap_or_else(|| s.to_string())
-      } else {
-        t.take();
-        "(unknown)".to_string()
-      };
+    // Every batch ends with DA1, which all terminals answer, so an
+    // unsupported query costs a round trip rather than a timeout.
+
+    // 1. XTVERSION: CSI > 0 q. On its own, because tmux would take the Kitty
+    //    query below for a window title.
+    let buf = t.ask(b"\x1b[>0q", |b| contains(b, b"\x1bP>|"));
+    let version = parse_version(&buf).unwrap_or("(unknown)".to_string());
 
     // If inside tmux, report tmux and stop further probing.
     if version.to_lowercase().contains("tmux") {
@@ -58,13 +49,24 @@ impl Caps {
       });
     }
 
-    // 2. Geometry probes (XTWINOPS)
-    // CSI 16 t -> cell size: CSI 6 ; height ; width t
-    let cell_hw = query_t(&mut t, 16, 6);
-    // CSI 14 t -> text area px: CSI 4 ; height ; width t
-    let area_hw = query_t(&mut t, 14, 4);
-    // CSI 18 t -> cells: CSI 8 ; rows ; cols t
-    let cells_rc = query_t(&mut t, 18, 8);
+    // 2. Everything else in one go:
+    //    CSI 16 t -> cell size: CSI 6 ; height ; width t
+    //    CSI 14 t -> text area px: CSI 4 ; height ; width t
+    //    CSI 18 t -> cells: CSI 8 ; rows ; cols t
+    //    a Kitty graphics query, and DECRQM for the modes below
+    let buf = t.ask(
+      b"\x1b[16t\x1b[14t\x1b[18t\
+        \x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\
+        \x1b[?1016$p\x1b[?2048$p\x1b[?2026$p\x1b[?2031$p",
+      |b| {
+        [6, 4, 8].iter().all(|&code| parse_csi_t(b, code).is_some())
+          && contains(b, b"\x1b_Gi=31;")
+      },
+    );
+    let cell_hw = parse_csi_t(&buf, 6);
+    let area_hw = parse_csi_t(&buf, 4);
+    let cells_rc = parse_csi_t(&buf, 8);
+    let kitty_graphics = contains(&buf, b"\x1b_Gi=31;OK");
 
     let cell_px = match cell_hw {
       Some((h, w)) if w > 0 && h > 0 => (w as u32, h as u32),
@@ -81,33 +83,31 @@ impl Caps {
       _ => (cells.0 as u32 * cell_px.0, cells.1 as u32 * cell_px.1),
     };
 
-    // 3. Kitty graphics probe, bounded by DA1 (which is always answered)
-    t.take();
-    t.write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
-    t.flush()?;
-    t.read_until(Duration::from_millis(1000), |b| {
-      contains(b, b"\x1b[?") && b.ends_with(b"c")
-    });
-    let buf = t.take();
-    let kitty_graphics = contains(&buf, b"OK");
-
-    // 4. DECRQM probes: modes 1016, 2048, 2026, 2031
-    let mode_1016 = probe_decrqm(&mut t, 1016);
-    let mode_2048 = probe_decrqm(&mut t, 2048);
-    let mode_2026 = probe_decrqm(&mut t, 2026);
-    let mode_2031 = probe_decrqm(&mut t, 2031);
-
     Ok(Self {
       terminal: version,
       kitty_graphics,
       cell_px,
       text_area_px,
       cells,
-      mode_1016,
-      mode_2048,
-      mode_2026,
-      mode_2031,
+      mode_1016: parse_decrqm(&buf, 1016),
+      mode_2048: parse_decrqm(&buf, 2048),
+      mode_2026: parse_decrqm(&buf, 2026),
+      mode_2031: parse_decrqm(&buf, 2031),
     })
+  }
+}
+
+/// Ask the terminal for its cell size again, after a font size change.
+///
+/// Reads stdin directly: call only between crossterm reads. Input that arrives
+/// in the few milliseconds before the answer is lost.
+pub fn query_cell_px(tty: &File) -> Option<(u32, u32)> {
+  let mut t = ProbeTerm::new(tty);
+  t.write(b"\x1b[16t");
+  t.read_until(Duration::from_millis(200), |b| parse_csi_t(b, 6).is_some());
+  match parse_csi_t(&t.inbuf, 6)? {
+    (h, w) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+    _ => None,
   }
 }
 
@@ -128,11 +128,14 @@ impl<'a> ProbeTerm<'a> {
     let _ = self.tty.write_all(bytes);
   }
 
-  fn flush(&mut self) -> io::Result<()> {
-    self.tty.flush()
-  }
-
-  fn take(&mut self) -> Vec<u8> {
+  /// Send `queries` followed by DA1 and return all replies.
+  fn ask(&mut self, queries: &[u8], complete: fn(&[u8]) -> bool) -> Vec<u8> {
+    self.write(&[queries, b"\x1b[c"].concat());
+    if self.read_until(Duration::from_millis(1000), has_da1) {
+      // Replies come in order, so whatever is missing now is most likely
+      // unsupported. Allow a moment in case the terminal reorders them.
+      self.read_until(Duration::from_millis(100), complete);
+    }
     std::mem::take(&mut self.inbuf)
   }
 
@@ -182,25 +185,25 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
   haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-fn query_t(
-  t: &mut ProbeTerm,
-  code: u32,
-  reply_code: u32,
-) -> Option<(usize, usize)> {
-  t.take();
-  let query = format!("\x1b[{code}t");
-  t.write(query.as_bytes());
-  let _ = t.flush();
-  let prefix = format!("\x1b[{reply_code};");
-  let ok = t.read_until(Duration::from_millis(800), |b| {
-    contains(b, prefix.as_bytes()) && b.ends_with(b"t")
-  });
-  let buf = t.take();
-  if ok {
-    parse_csi_t(&buf, reply_code)
-  } else {
-    None
-  }
+/// Whether `buf` holds a complete DA1 reply: CSI ? Ps ; ... c
+fn has_da1(buf: &[u8]) -> bool {
+  let prefix = b"\x1b[?";
+  buf.windows(prefix.len()).enumerate().any(|(i, w)| {
+    w == prefix
+      && buf[i + prefix.len()..]
+        .iter()
+        .find(|c| !c.is_ascii_digit() && **c != b';')
+        == Some(&b'c')
+  })
+}
+
+/// The name in an XTVERSION reply: DCS > | name ST
+fn parse_version(buf: &[u8]) -> Option<String> {
+  let prefix = b"\x1bP>|";
+  let start =
+    buf.windows(prefix.len()).position(|w| w == prefix)? + prefix.len();
+  let len = buf[start..].windows(2).position(|w| w == b"\x1b\\")?;
+  Some(String::from_utf8_lossy(&buf[start..start + len]).into_owned())
 }
 
 fn parse_csi_t(buf: &[u8], code: u32) -> Option<(usize, usize)> {
@@ -218,21 +221,9 @@ fn parse_csi_t(buf: &[u8], code: u32) -> Option<(usize, usize)> {
   Some((a, b))
 }
 
-fn probe_decrqm(t: &mut ProbeTerm, mode: u32) -> bool {
-  t.take();
-  let query = format!("\x1b[?{mode}$p");
-  t.write(query.as_bytes());
-  let _ = t.flush();
-
+/// Whether a DECRPM reply (CSI ? mode ; status $ y) reports the mode as known.
+fn parse_decrqm(buf: &[u8], mode: u32) -> bool {
   let prefix = format!("\x1b[?{mode};");
-  let ok = t.read_until(Duration::from_millis(400), |b| {
-    contains(b, prefix.as_bytes()) && b.ends_with(b"$y")
-  });
-  let buf = t.take();
-  if !ok {
-    return false;
-  }
-
   let start = match buf
     .windows(prefix.len())
     .position(|w| w == prefix.as_bytes())
@@ -266,5 +257,32 @@ fn get_winsize_cells() -> Option<(u16, u16)> {
     } else {
       None
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn test_replies_are_found_in_one_batch() {
+    let buf = b"\x1b[6;20;10t\x1b[4;860;1420t\x1b[8;43;142t\
+      \x1b_Gi=31;OK\x1b\\\x1b[?1016;2$y\x1b[?2048;0$y\x1b[?62;22;52c";
+    assert_eq!(parse_csi_t(buf, 6), Some((20, 10)));
+    assert_eq!(parse_csi_t(buf, 4), Some((860, 1420)));
+    assert_eq!(parse_csi_t(buf, 8), Some((43, 142)));
+    assert!(parse_decrqm(buf, 1016));
+    assert!(!parse_decrqm(buf, 2048), "status 0 is an unknown mode");
+    assert!(!parse_decrqm(buf, 2026), "no reply");
+    assert!(has_da1(buf));
+    // DECRPM replies are not DA1, nor is one still on its way.
+    assert!(!has_da1(b"\x1b[?1016;2$y\x1b[?62;22"));
+  }
+
+  #[test]
+  fn test_version_reply() {
+    let buf = b"\x1bP>|ghostty 1.4.0\x1b\\\x1b[?62;22c";
+    assert_eq!(parse_version(buf).as_deref(), Some("ghostty 1.4.0"));
+    assert_eq!(parse_version(b"\x1b[?62;22c"), None);
   }
 }

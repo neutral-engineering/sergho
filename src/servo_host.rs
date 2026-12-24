@@ -2,29 +2,84 @@
 //! from the thread that constructed `ServoHost`.
 
 use std::cell::{Cell, RefCell};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use dpi::PhysicalSize;
 use euclid::Scale;
 use servo::{
-  Code, Cursor, DeviceIntPoint, DeviceIntRect, DevicePoint, EmbedderControl,
-  EmbedderControlId, EventLoopWaker, InputEvent, InputEventId,
-  InputEventResult, JSValue, JavaScriptEvaluationError, Key, KeyState,
-  KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton,
-  MouseButtonAction, MouseButtonEvent, MouseMoveEvent, Opts, Preferences,
-  RenderingContext, RgbaImage, Scroll, Servo, ServoBuilder,
-  SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+  ClipboardDelegate, Code, Cursor, DevicePoint, DeviceVector2D,
+  EditingActionEvent, EmbedderControl, EmbedderControlId, EventLoopWaker,
+  InputEvent, InputEventId, InputEventResult, JSValue,
+  JavaScriptEvaluationError, Key, KeyState, KeyboardEvent, LoadStatus,
+  Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
+  MouseMoveEvent, Opts, Preferences, RenderingContext, RgbaImage, Scroll,
+  Servo, ServoBuilder, SoftwareRenderingContext, StringRequest,
+  UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate,
   WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 
-/// Woken from Servo's worker threads; drained by the main loop. `Send + Sync`
-/// as required
-/// by `EventLoopWaker` (embedder-traits/lib.rs:239).
+// GL enums for `ServoHost::render`; gleam is not a direct dependency.
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+
+/// Opens `target=_blank` links in the current view. There are no tabs, so
+/// Servo would otherwise ignore the click. Only touches links as they are
+/// clicked: `window.open()` popups stay blocked.
+const BLANK_TARGET_JS: &str = r#"
+  document.addEventListener('click', e => {
+    for (const el of e.composedPath()) {
+      if (!el.matches || !el.matches('a[href], area[href]')) continue;
+      const base = document.querySelector('base[target]');
+      const target = el.getAttribute('target') || (base ? base.target : '');
+      if (target.toLowerCase() === '_blank') el.target = '_top';
+      return;
+    }
+  }, true);
+"#;
+
+/// Called from Servo's worker threads; `Send + Sync` as required by
+/// `EventLoopWaker` (embedder-traits/lib.rs:239). Ends `ServoHost::wait`
+/// through a socket pair, so the main loop sleeps until there is work.
 #[derive(Clone)]
-struct Waker(Arc<AtomicBool>);
+struct Waker(Arc<WakerInner>);
+
+struct WakerInner {
+  /// Set from the first wake until the next spin, which keeps at most one
+  /// byte in flight.
+  pending: AtomicBool,
+  tx: UnixStream,
+  rx: UnixStream,
+}
+
+impl Waker {
+  fn new() -> io::Result<Self> {
+    let (tx, rx) = UnixStream::pair()?;
+    tx.set_nonblocking(true)?;
+    rx.set_nonblocking(true)?;
+    let waker = Self(Arc::new(WakerInner {
+      pending: AtomicBool::new(false),
+      tx,
+      rx,
+    }));
+    waker.wake();
+    Ok(waker)
+  }
+
+  /// Forget earlier wakes. Call right before spinning: work queued before a
+  /// wake that lands in here is picked up by that spin.
+  fn reset(&self) {
+    let mut buf = [0u8; 16];
+    while matches!((&self.0.rx).read(&mut buf), Ok(n) if n > 0) {}
+    self.0.pending.store(false, Ordering::SeqCst);
+  }
+}
 
 impl EventLoopWaker for Waker {
   fn clone_box(&self) -> Box<dyn EventLoopWaker> {
@@ -32,7 +87,43 @@ impl EventLoopWaker for Waker {
   }
 
   fn wake(&self) {
-    self.0.store(true, Ordering::Release);
+    if !self.0.pending.swap(true, Ordering::SeqCst) {
+      let _ = (&self.0.tx).write(&[1]);
+    }
+  }
+}
+
+/// What ended `ServoHost::wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+  /// Terminal input is ready to read.
+  Input,
+  /// Servo work, a signal or the timeout.
+  Other,
+  /// The terminal is gone.
+  Hangup,
+}
+
+/// Clipboard for page content. Copies stay inside sergho; text pasted into
+/// the terminal is handed to the one paste event it causes.
+#[derive(Default)]
+struct Clipboard {
+  text: RefCell<String>,
+  terminal_paste: RefCell<Option<String>>,
+}
+
+impl ClipboardDelegate for Clipboard {
+  fn clear(&self, _webview: WebView) {
+    self.text.borrow_mut().clear();
+  }
+
+  fn get_text(&self, _webview: WebView, request: StringRequest) {
+    let pasted = self.terminal_paste.borrow_mut().take();
+    request.success(pasted.unwrap_or_else(|| self.text.borrow().clone()));
+  }
+
+  fn set_text(&self, _webview: WebView, new_contents: String) {
+    *self.text.borrow_mut() = new_contents;
   }
 }
 
@@ -41,6 +132,7 @@ impl EventLoopWaker for Waker {
 #[derive(Default)]
 struct Shared {
   dirty: Cell<bool>,
+  load_completed: Cell<bool>,
   crashed: Cell<bool>,
   cursor: Cell<Cursor>,
   handled: RefCell<Vec<(InputEventId, InputEventResult)>>,
@@ -53,9 +145,16 @@ struct Shared {
 
 impl WebViewDelegate for Shared {
   // servo/webview_delegate.rs:952 — called when a new frame is ready to paint.
-  fn notify_new_frame_ready(&self, webview: WebView) {
-    webview.paint(); // servo/webview.rs:755 (does make_current itself)
+  // Painting waits for `ServoHost::render`, so frames that would never be shown
+  // cost nothing.
+  fn notify_new_frame_ready(&self, _webview: WebView) {
     self.dirty.set(true);
+  }
+
+  fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+    if status == LoadStatus::Complete {
+      self.load_completed.set(true);
+    }
   }
 
   // servo/webview_delegate.rs:975 — called when a pipeline crashes.
@@ -125,8 +224,11 @@ pub struct ServoHost {
   servo: Servo,
   context: Rc<SoftwareRenderingContext>,
   shared: Rc<Shared>,
+  clipboard: Rc<Clipboard>,
   waker: Waker,
   frame: Option<RgbaImage>,
+  /// The buffer the next frame is read into; swapped with `frame`.
+  back: Vec<u8>,
   mouse_pos: Cell<DevicePoint>,
   zoom: Cell<f32>,
   pending_link_hints: Rc<RefCell<Option<Vec<String>>>>,
@@ -179,7 +281,7 @@ impl ServoHost {
       ..Default::default()
     };
 
-    let waker = Waker(Arc::new(AtomicBool::new(true)));
+    let waker = Waker::new()?;
     let servo = ServoBuilder::default()
       .opts(opts)
       .preferences(prefs)
@@ -189,10 +291,16 @@ impl ServoHost {
 
     let shared = Rc::new(Shared::default());
     let parsed_url = Url::parse(url)?;
+    let clipboard = Rc::new(Clipboard::default());
+    let user_content = Rc::new(UserContentManager::new(&servo));
+    user_content
+      .add_script(Rc::new(UserScript::new(BLANK_TARGET_JS.to_string(), None)));
     let webview = WebViewBuilder::new(&servo, context.clone())
       .url(parsed_url)
       .hidpi_scale_factor(Scale::new(1.0)) // Terminal: 1.0
       .delegate(shared.clone())
+      .clipboard_delegate(clipboard.clone())
+      .user_content_manager(user_content)
       .build();
 
     Ok(Self {
@@ -200,39 +308,102 @@ impl ServoHost {
       servo,
       context,
       shared,
+      clipboard,
       waker,
       frame: None,
+      back: Vec::new(),
       mouse_pos: Cell::new(DevicePoint::zero()),
       zoom: Cell::new(1.0),
       pending_link_hints: Rc::new(RefCell::new(None)),
     })
   }
 
-  /// Spin the Servo event loop once (non-blocking).
-  ///
-  /// Returns true when a new frame was read back from the rendering context.
-  pub fn pump(&mut self) -> bool {
-    self.waker.0.store(false, Ordering::Release);
+  /// Sleep until Servo has work, `timeout` passes, a signal arrives or, with
+  /// `watch_input`, stdin is readable.
+  pub fn wait(&self, timeout: Duration, watch_input: bool) -> Wake {
+    let mut fds = [self.waker.0.rx.as_raw_fd(), libc::STDIN_FILENO].map(|fd| {
+      libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+      }
+    });
+    // Round up, or a wait below 1 ms would spin.
+    let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    let count = if watch_input { 2 } else { 1 };
+    // SAFETY: fds outlives the call and holds at least `count` entries.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, ms) };
+    // On error (EINTR) revents is not meaningful.
+    let input = if ready > 0 { fds[1].revents } else { 0 };
+    if input & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+      Wake::Hangup
+    } else if input & libc::POLLIN != 0 {
+      Wake::Input
+    } else {
+      Wake::Other
+    }
+  }
+
+  /// Spin the Servo event loop once (non-blocking), without painting.
+  pub fn spin(&self) {
+    self.waker.reset();
     self.servo.spin_event_loop();
+  }
+
+  /// True if Servo has a frame for `render()` to paint.
+  pub fn frame_ready(&self) -> bool {
+    self.shared.dirty.get()
+  }
+
+  /// Paint the waiting frame, if any, and read it back.
+  ///
+  /// Returns true when the pixels differ from the previous frame.
+  pub fn render(&mut self) -> bool {
     if !self.shared.dirty.replace(false) {
       return false;
     }
-    // notify_new_frame_ready already called webview.paint().
-    // read_to_image reads the back buffer, so no present() call is required.
-    let rect = DeviceIntRect::from_origin_and_size(
-      DeviceIntPoint::zero(),
-      self.context.size2d().to_i32(),
+    self.webview.paint(); // servo/webview.rs:755 (does make_current itself)
+
+    // Same as RenderingContext::read_to_image, minus its two extra full-frame
+    // buffers per call. This reads the back buffer, so no present() is needed.
+    let size = self.context.size();
+    let stride = size.width as usize * 4;
+    let mut pixels = std::mem::take(&mut self.back);
+    pixels.resize(stride * size.height as usize, 0);
+    self.context.prepare_for_rendering(); // binds the framebuffer
+    let gl = self.context.gleam_gl_api();
+    gl.bind_vertex_array(0);
+    gl.read_pixels_into_buffer(
+      0,
+      0,
+      size.width as i32,
+      size.height as i32,
+      GL_RGBA,
+      GL_UNSIGNED_BYTE,
+      &mut pixels,
     );
-    if let Some(image) = self.context.read_to_image(rect) {
-      self.frame = Some(image);
-      return true;
+    let error = gl.get_error();
+    if error != 0 {
+      log::warn!("GL error {error:#x} after reading the frame");
     }
-    false
+    flip_rows(&mut pixels, stride);
+
+    let image = RgbaImage::from_raw(size.width, size.height, pixels)
+      .expect("buffer sized to the frame");
+    if self.frame.as_ref() == Some(&image) {
+      self.back = image.into_raw();
+      return false;
+    }
+    if let Some(old) = self.frame.replace(image) {
+      self.back = old.into_raw();
+    }
+    true
   }
 
-  /// True if Servo asked to be spun since the last `pump()`.
-  pub fn wants_spin(&self) -> bool {
-    self.waker.0.load(Ordering::Acquire)
+  /// `spin()` then `render()`, for callers that want every frame.
+  pub fn pump(&mut self) -> bool {
+    self.spin();
+    self.render()
   }
 
   /// True if a webview pipeline crashed.
@@ -265,6 +436,11 @@ impl ServoHost {
     self.webview.load_status()
   }
 
+  /// True if a page finished loading since the last call.
+  pub fn take_load_completed(&self) -> bool {
+    self.shared.load_completed.take()
+  }
+
   /// Load a new URL.
   pub fn load(&self, url: Url) {
     self.webview.load(url);
@@ -275,24 +451,30 @@ impl ServoHost {
     self.webview.reload();
   }
 
-  /// Go back one entry in history if possible.
-  pub fn go_back(&self) {
-    if self.webview.can_go_back() {
+  /// Go back one entry in history. False if there is none.
+  pub fn go_back(&self) -> bool {
+    let possible = self.webview.can_go_back();
+    if possible {
       self.webview.go_back(1);
     }
+    possible
   }
 
-  /// Go forward one entry in history if possible.
-  pub fn go_forward(&self) {
-    if self.webview.can_go_forward() {
+  /// Go forward one entry in history. False if there is none.
+  pub fn go_forward(&self) -> bool {
+    let possible = self.webview.can_go_forward();
+    if possible {
       self.webview.go_forward(1);
     }
+    possible
   }
 
   /// Resize the webview. WebView::resize also resizes the rendering context.
   pub fn resize(&mut self, size: PhysicalSize<u32>) {
     self.webview.resize(size);
     self.frame = None;
+    // Servo sends no new frame if the pixel size came out the same.
+    self.shared.dirty.set(true);
   }
 
   /// Current page zoom factor.
@@ -305,6 +487,7 @@ impl ServoHost {
     let clamped = zoom.clamp(0.1, 10.0);
     self.zoom.set(clamped);
     self.webview.set_page_zoom(clamped);
+    self.waker.wake(); // as in `scroll`
   }
 
   /// Focus the webview.
@@ -369,14 +552,42 @@ impl ServoHost {
     self.send_key_event(KeyState::Up, key, code, modifiers, false);
   }
 
-  /// Send a printable character.
-  pub fn send_char(&self, c: char) {
-    let mods = if c.is_uppercase() {
-      Modifiers::SHIFT
-    } else {
-      Modifiers::empty()
-    };
-    self.send_key(Key::Character(c.to_string()), code_for_char(c), mods);
+  /// Paste `text` into the focused element, as one paste event.
+  pub fn paste(&self, text: &str) {
+    *self.clipboard.terminal_paste.borrow_mut() = Some(text.to_string());
+    self
+      .webview
+      .notify_input_event(InputEvent::EditingAction(EditingActionEvent::Paste));
+  }
+
+  /// Focus the first visible text field. The result becomes Some(whether there
+  /// was one) once the page has run the script.
+  pub fn focus_first_text_field(&self) -> Rc<Cell<Option<bool>>> {
+    self.evaluate_flag(
+      r#"(() => {
+        const skip = ['hidden', 'button', 'submit', 'reset', 'checkbox',
+          'radio', 'file', 'image', 'color', 'range'];
+        for (const el of document.querySelectorAll('input, textarea')) {
+          if (el.disabled || skip.includes(el.type)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (getComputedStyle(el).visibility === 'hidden') continue;
+          el.focus();
+          return true;
+        }
+        return false;
+      })()"#,
+    )
+  }
+
+  /// Run a script that returns a boolean. Errors count as false.
+  fn evaluate_flag(&self, script: &str) -> Rc<Cell<Option<bool>>> {
+    let flag = Rc::new(Cell::new(None));
+    let result = flag.clone();
+    self.evaluate_javascript(script, move |value| {
+      result.set(Some(matches!(value, Ok(JSValue::Boolean(true)))));
+    });
+    flag
   }
 
   /// Send mouse motion and/or button click.
@@ -427,20 +638,29 @@ impl ServoHost {
       )));
   }
 
+  /// Programmatic scroll of the scrollable area under cursor, for keyboard
+  /// scrolling: no wheel event, and no wait for the page to decline one.
+  /// Positive dy scrolls down (reveals content below).
+  pub fn scroll_page_by(&self, dy: f32) {
+    self.scroll(Scroll::Delta(DeviceVector2D::new(0.0, dy).into()));
+  }
+
+  fn scroll(&self, scroll: Scroll) {
+    self
+      .webview
+      .notify_scroll_event(scroll, WebViewPoint::Device(self.mouse_pos.get()));
+    // Takes effect in the next spin, which nothing else asks for.
+    self.waker.wake();
+  }
+
   /// Programmatic scroll to the top of the scrollable area under cursor.
   pub fn scroll_to_top(&self) {
-    self.webview.notify_scroll_event(
-      Scroll::Start,
-      WebViewPoint::Device(self.mouse_pos.get()),
-    );
+    self.scroll(Scroll::Start);
   }
 
   /// Programmatic scroll to the bottom of the scrollable area under cursor.
   pub fn scroll_to_bottom(&self) {
-    self.webview.notify_scroll_event(
-      Scroll::End,
-      WebViewPoint::Device(self.mouse_pos.get()),
-    );
+    self.scroll(Scroll::End);
   }
 
   /// Evaluate JavaScript string with a completion callback.
@@ -479,27 +699,25 @@ impl ServoHost {
           window.__sergho_hints = {};
           const chars = 'asdfjklghweruionmcv';
           const candidates = Array.from(document.querySelectorAll('a[href], button, input:not([type=hidden]), textarea, select, [role="button"], [onclick]'));
-          const visible = candidates.filter(el => {
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return false;
-            if (r.bottom < 0 || r.top > window.innerHeight) return false;
-            if (r.right < 0 || r.left > window.innerWidth) return false;
-            const style = window.getComputedStyle(el);
-            return style.visibility !== 'hidden' && style.display !== 'none';
-          });
-
-          // Deduplicate elements that have nearly identical top-left
-          // coordinates
+          // Measure everything first: reading a rect after inserting a badge
+          // would lay the page out again for every link.
           const deduplicated = [];
-          for (const el of visible) {
+          for (const el of candidates) {
             const r = el.getBoundingClientRect();
-            const dup = deduplicated.some(existing => {
-              const er = existing.getBoundingClientRect();
-              return Math.abs(r.left - er.left) < 4 && Math.abs(r.top - er.top) < 4;
-            });
-            if (!dup) deduplicated.push(el);
+            if (r.width <= 0 || r.height <= 0) continue;
+            if (r.bottom < 0 || r.top > window.innerHeight) continue;
+            if (r.right < 0 || r.left > window.innerWidth) continue;
+            const style = window.getComputedStyle(el);
+            if (style.visibility === 'hidden' || style.display === 'none') continue;
+            // Skip elements that have nearly identical top-left coordinates
+            const { left, top } = r;
+            const dup = deduplicated.some(o =>
+              Math.abs(left - o.left) < 4 && Math.abs(top - o.top) < 4);
+            if (!dup) deduplicated.push({ el, left, top });
           }
 
+          // Two letters cover this many; links past that get no hint.
+          deduplicated.splice(chars.length * chars.length);
           const count = deduplicated.length;
           if (count === 0) return "";
 
@@ -525,20 +743,21 @@ impl ServoHost {
           }
 
           const result = [];
-          deduplicated.forEach((el, idx) => {
+          const badges = document.createDocumentFragment();
+          deduplicated.forEach(({ el, left, top }, idx) => {
             const hint = hints[idx];
             window.__sergho_hints[hint] = el;
             result.push(hint);
-            const r = el.getBoundingClientRect();
             const badge = document.createElement('span');
             badge.className = '__sergho_hint_badge';
             badge.dataset.hint = hint;
             badge.textContent = hint.toUpperCase();
             badge.style.cssText = 'position:fixed;z-index:2147483647;background:#fcc21b;color:#111;font-family:monospace;font-size:11px;font-weight:bold;line-height:12px;border:1px solid #111;padding:1px 3px;border-radius:2px;box-shadow:0 1px 3px rgba(0,0,0,0.5);pointer-events:none;';
-            badge.style.left = Math.max(0, Math.round(r.left)) + 'px';
-            badge.style.top = Math.max(0, Math.round(r.top)) + 'px';
-            document.documentElement.appendChild(badge);
+            badge.style.left = Math.max(0, Math.round(left)) + 'px';
+            badge.style.top = Math.max(0, Math.round(top)) + 'px';
+            badges.appendChild(badge);
           });
+          document.documentElement.appendChild(badges);
           window.requestAnimationFrame(() => {});
           return result.join(",");
         })()
@@ -586,8 +805,9 @@ impl ServoHost {
   }
 
   /// Activate a link hint by key, triggering a click or focus on the matching
-  /// element.
-  pub fn activate_link_hint(&self, key: &str) {
+  /// element. The result becomes Some(whether that focused a text field) once
+  /// the page has run the script.
+  pub fn activate_link_hint(&self, key: &str) -> Rc<Cell<Option<bool>>> {
     *self.pending_link_hints.borrow_mut() = None;
     let clean_key = key.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!(
@@ -601,11 +821,14 @@ impl ServoHost {
               document.querySelectorAll('.__sergho_hint_badge').forEach(e => e.remove());
               delete window.__sergho_hints;
               window.requestAnimationFrame(() => {{}});
+              return !!el && el === document.activeElement
+                && el.matches('input, textarea');
             }})()
             "#
     );
-    self.evaluate_javascript(script, |_| {});
+    let focused = self.evaluate_flag(&script);
     self.nudge_frame();
+    focused
   }
 
   /// Clear all link hint badges from DOM.
@@ -625,64 +848,18 @@ impl ServoHost {
   }
 }
 
-/// Map a char to its corresponding standard keyboard `Code`.
-#[allow(dead_code)]
-fn code_for_char(c: char) -> Code {
-  match c {
-    'a'..='z' | 'A'..='Z' => match c.to_ascii_uppercase() {
-      'A' => Code::KeyA,
-      'B' => Code::KeyB,
-      'C' => Code::KeyC,
-      'D' => Code::KeyD,
-      'E' => Code::KeyE,
-      'F' => Code::KeyF,
-      'G' => Code::KeyG,
-      'H' => Code::KeyH,
-      'I' => Code::KeyI,
-      'J' => Code::KeyJ,
-      'K' => Code::KeyK,
-      'L' => Code::KeyL,
-      'M' => Code::KeyM,
-      'N' => Code::KeyN,
-      'O' => Code::KeyO,
-      'P' => Code::KeyP,
-      'Q' => Code::KeyQ,
-      'R' => Code::KeyR,
-      'S' => Code::KeyS,
-      'T' => Code::KeyT,
-      'U' => Code::KeyU,
-      'V' => Code::KeyV,
-      'W' => Code::KeyW,
-      'X' => Code::KeyX,
-      'Y' => Code::KeyY,
-      'Z' => Code::KeyZ,
-      _ => Code::Unidentified,
-    },
-    '0' => Code::Digit0,
-    '1' => Code::Digit1,
-    '2' => Code::Digit2,
-    '3' => Code::Digit3,
-    '4' => Code::Digit4,
-    '5' => Code::Digit5,
-    '6' => Code::Digit6,
-    '7' => Code::Digit7,
-    '8' => Code::Digit8,
-    '9' => Code::Digit9,
-    ' ' => Code::Space,
-    '\n' | '\r' => Code::Enter,
-    '\t' => Code::Tab,
-    '-' | '_' => Code::Minus,
-    '=' | '+' => Code::Equal,
-    '[' | '{' => Code::BracketLeft,
-    ']' | '}' => Code::BracketRight,
-    ';' | ':' => Code::Semicolon,
-    '\'' | '"' => Code::Quote,
-    '`' | '~' => Code::Backquote,
-    '\\' | '|' => Code::Backslash,
-    ',' | '<' => Code::Comma,
-    '.' | '>' => Code::Period,
-    '/' | '?' => Code::Slash,
-    _ => Code::Unidentified,
+/// Reverse the order of the rows in place: GL returns the bottom row first.
+fn flip_rows(pixels: &mut [u8], stride: usize) {
+  if stride == 0 {
+    return;
+  }
+  let half = pixels.len() / stride / 2 * stride;
+  let (top, rest) = pixels.split_at_mut(half);
+  for (a, b) in top
+    .chunks_exact_mut(stride)
+    .zip(rest.chunks_exact_mut(stride).rev())
+  {
+    a.swap_with_slice(b);
   }
 }
 
@@ -690,6 +867,41 @@ fn code_for_char(c: char) -> Code {
 mod tests {
   use super::*;
   use std::time::{Duration, Instant};
+
+  #[test]
+  fn test_flip_rows() {
+    let mut odd = [1, 1, 2, 2, 3, 3];
+    flip_rows(&mut odd, 2);
+    assert_eq!(odd, [3, 3, 2, 2, 1, 1]);
+    let mut even = [1, 1, 2, 2];
+    flip_rows(&mut even, 2);
+    assert_eq!(even, [2, 2, 1, 1]);
+    flip_rows(&mut [], 0);
+  }
+
+  #[test]
+  fn test_wake_ends_the_next_wait_only() {
+    let waker = Waker::new().unwrap();
+    let readable = |w: &Waker| {
+      let mut fd = libc::pollfd {
+        fd: w.0.rx.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+      };
+      // SAFETY: fd is one valid pollfd.
+      unsafe { libc::poll(&mut fd, 1, 0) == 1 }
+    };
+    assert!(readable(&waker), "the first wait must not sleep");
+    waker.reset();
+    assert!(!readable(&waker));
+    let other = waker.clone();
+    std::thread::spawn(move || (0..1000).for_each(|_| other.wake()))
+      .join()
+      .unwrap();
+    assert!(readable(&waker));
+    waker.reset();
+    assert!(!readable(&waker), "one reset clears any number of wakes");
+  }
 
   #[test]
   fn test_servo_handled_status_on_input_vs_body() {

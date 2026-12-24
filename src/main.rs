@@ -114,7 +114,8 @@ fn main() {
     // Interactive mode logs only to a file: stderr is the terminal.
     init_logger(cli.log.as_deref(), None);
     if let Err(err) = app::run(url.as_str(), cli.fps, cli.graphics) {
-      eprintln!("Error: {err:#}");
+      // Not eprintln, which panics if the terminal is what went away.
+      let _ = writeln!(io::stderr(), "Error: {err:#}");
       std::process::exit(1);
     }
   }

@@ -167,7 +167,12 @@ runs, so a site with its own `j`/`k` shortcuts keeps them.
 Arrow keys, Space, Page Up/Down, Home and End scroll the way they do in any
 browser. The mouse works for clicking, hovering and wheel scrolling, and a
 click on the URL bar edits the URL. While a text field has focus the status
-line shows `INSERT` and every key goes to the page.
+line shows `INSERT` and every key goes to the page. Pasting goes to the focused
+field, or to the URL prompt while that is open.
+
+The URL prompt takes the usual editing keys: `Ctrl+A` / `Ctrl+E` to jump to the
+start / end, `Ctrl+W` to delete a word, `Ctrl+U` / `Ctrl+K` to delete to the
+start / end. Links that ask for a new tab open in the current page.
 
 ## screenshots
 

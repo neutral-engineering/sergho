@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -27,6 +29,9 @@ pub enum AppAction {
 /// few pumps; the timeout only matters for a wedged page.
 const HANDLED_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// How long to hold keys back while the page moves focus to a text field.
+const FOCUS_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// A key we have a binding for, already sent to the page and parked until Servo
 /// says
 /// whether the page consumed it (two-tier dispatch, PLAN.md section 2).
@@ -36,11 +41,26 @@ struct PendingBinding {
   deadline: Instant,
 }
 
+/// We asked the page to focus a text field and have not heard back yet.
+struct FocusWait {
+  /// Whether a text field took focus, once the page has answered.
+  focused: Rc<Cell<Option<bool>>>,
+  /// The user asked for a text field (`i`), rather than for a link that may be
+  /// one (`f`).
+  requested: bool,
+  deadline: Instant,
+}
+
 /// Per-session input state owned by the app loop.
 pub struct InputState {
-  cell_h: u32,
+  pub cell_h: u32,
   last_g_time: Option<Instant>,
   pending: Vec<PendingBinding>,
+  focus_wait: Option<FocusWait>,
+  /// Keys typed before the one ahead of them took effect; see `must_hold`.
+  held: VecDeque<KeyEvent>,
+  /// The button pressed inside the page and not yet released.
+  page_button: Option<MouseButton>,
 }
 
 impl InputState {
@@ -49,7 +69,63 @@ impl InputState {
       cell_h,
       last_g_time: None,
       pending: Vec::new(),
+      focus_wait: None,
+      held: VecDeque::new(),
+      page_button: None,
     }
+  }
+
+  /// When `resolve_pending` has to run again even if nothing else happens.
+  pub fn next_deadline(&self) -> Option<Instant> {
+    let pending = self.pending.iter().map(|p| p.deadline);
+    pending
+      .chain(self.focus_wait.iter().map(|w| w.deadline))
+      .min()
+  }
+
+  /// True while an earlier key is still on its way to changing what the next
+  /// one means: `o` before the prompt opens, `f` before the hints arrive, `i`
+  /// before the field has focus. Acting on the next key now would run it as a
+  /// binding, so typing "oquit" fast would quit.
+  fn must_hold(&self, ui: &UiState) -> bool {
+    match ui.mode {
+      AppMode::Command => false,
+      AppMode::Hints => ui.active_hints.is_empty(),
+      AppMode::Normal => {
+        self.focus_wait.is_some()
+          || self
+            .pending
+            .iter()
+            .any(|p| matches!(p.code, KeyCode::Char('o' | 'O')))
+      }
+    }
+  }
+}
+
+/// Back to normal mode, with the badges removed from the page.
+fn leave_hints(host: &ServoHost, ui: &mut UiState, input: &mut InputState) {
+  host.clear_link_hints();
+  ui.reset_hints();
+  input.held.clear();
+}
+
+/// Show the link hints the page answered with.
+pub fn hints_arrived(
+  hints: Vec<String>,
+  host: &ServoHost,
+  ui: &mut UiState,
+  input: &mut InputState,
+) {
+  if ui.mode != AppMode::Hints {
+    host.clear_link_hints();
+  } else if hints.is_empty() {
+    ui.reset_hints();
+    ui.set_status("No visible clickable links");
+    // What was typed since was meant as a hint.
+    input.held.clear();
+  } else {
+    ui.active_hints = hints;
+    ui.clear_status();
   }
 }
 
@@ -158,42 +234,62 @@ pub fn handle_key_event(
       return Ok(AppAction::Continue);
     }
     if ui.mode == AppMode::Hints {
-      host.clear_link_hints();
-      ui.mode = AppMode::Normal;
-      ui.hint_input.clear();
-      ui.active_hints.clear();
-      ui.clear_status();
-      ui.dirty = true;
+      leave_hints(host, ui, input);
       return Ok(AppAction::Continue);
     }
     return Ok(AppAction::Quit);
   }
 
+  // Esc must work even if the hints never arrive.
+  let cancels_hints = ui.mode == AppMode::Hints && event.code == KeyCode::Esc;
+  if !cancels_hints && (!input.held.is_empty() || input.must_hold(ui)) {
+    input.held.push_back(event);
+    return Ok(AppAction::Continue);
+  }
+  dispatch_key(event, host, ui, input)
+}
+
+fn dispatch_key(
+  event: KeyEvent,
+  host: &mut ServoHost,
+  ui: &mut UiState,
+  input: &mut InputState,
+) -> anyhow::Result<AppAction> {
   match ui.mode {
     AppMode::Command => handle_command_key(event, host, ui),
-    AppMode::Hints => handle_hints_key(event, host, ui),
+    AppMode::Hints => handle_hints_key(event, host, ui, input),
     AppMode::Normal => handle_normal_key(event, host, ui, input),
   }
+}
+
+/// Handle the held keys that no longer have to wait. Call after
+/// `resolve_pending`. Returns their actions in key order.
+pub fn replay_held(
+  host: &mut ServoHost,
+  ui: &mut UiState,
+  input: &mut InputState,
+) -> anyhow::Result<Vec<AppAction>> {
+  let mut actions = Vec::new();
+  while !input.must_hold(ui)
+    && let Some(event) = input.held.pop_front()
+  {
+    actions.push(dispatch_key(event, host, ui, input)?);
+  }
+  Ok(actions)
 }
 
 fn handle_hints_key(
   event: KeyEvent,
   host: &mut ServoHost,
   ui: &mut UiState,
+  input: &mut InputState,
 ) -> anyhow::Result<AppAction> {
   if event.kind == KeyEventKind::Release {
     return Ok(AppAction::Continue);
   }
 
   match event.code {
-    KeyCode::Esc => {
-      host.clear_link_hints();
-      ui.mode = AppMode::Normal;
-      ui.hint_input.clear();
-      ui.active_hints.clear();
-      ui.clear_status();
-      ui.dirty = true;
-    }
+    KeyCode::Esc => leave_hints(host, ui, input),
     KeyCode::Backspace => {
       ui.hint_input.pop();
       host.filter_link_hints(&ui.hint_input);
@@ -206,12 +302,12 @@ fn handle_hints_key(
 
       // Check if matches an active hint exactly
       if ui.active_hints.iter().any(|h| h == &candidate) {
-        host.activate_link_hint(&candidate);
-        ui.mode = AppMode::Normal;
-        ui.hint_input.clear();
-        ui.active_hints.clear();
-        ui.clear_status();
-        ui.dirty = true;
+        input.focus_wait = Some(FocusWait {
+          focused: host.activate_link_hint(&candidate),
+          requested: false,
+          deadline: Instant::now() + FOCUS_TIMEOUT,
+        });
+        ui.reset_hints();
       } else if ui.active_hints.iter().any(|h| h.starts_with(&candidate)) {
         // Prefix matches: keep waiting for next character and update badge
         // displays
@@ -253,9 +349,24 @@ fn handle_command_key(
         }
       }
     }
-    KeyCode::Char('u') if event.modifiers.contains(KeyModifiers::CONTROL) => {
-      ui.prompt.clear_to_start();
-      ui.dirty = true;
+    // The usual line-editing keys; any other shortcut must not type its
+    // letter. Alt is left alone: it composes characters on macOS.
+    KeyCode::Char(c)
+      if event
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) =>
+    {
+      if event.modifiers.contains(KeyModifiers::CONTROL) {
+        match c.to_ascii_lowercase() {
+          'a' => ui.prompt.cursor_home(),
+          'e' => ui.prompt.cursor_end(),
+          'k' => ui.prompt.clear_to_end(),
+          'u' => ui.prompt.clear_to_start(),
+          'w' => ui.prompt.delete_word(),
+          _ => {}
+        }
+        ui.dirty = true;
+      }
     }
     KeyCode::Char(c) => {
       ui.prompt.insert_char(c);
@@ -313,24 +424,24 @@ fn handle_normal_key(
     return Ok(AppAction::Continue);
   }
 
-  let pressed =
-    matches!(event.kind, KeyEventKind::Press | KeyEventKind::Repeat);
+  // Ctrl+F and the like are the page's, not `f` with something held down.
+  let pressed = event.kind != KeyEventKind::Release
+    && !event.modifiers.intersects(
+      KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+    );
 
   // Mode switches act immediately and never reach the page.
   if pressed && event.code == KeyCode::Char('i') {
-    host.evaluate_javascript(
-            "(() => { const el = document.querySelector('input:not([type=hidden]), textarea'); if (el) el.focus(); })()",
-            |_| {},
-        );
-    ui.dirty = true;
+    input.focus_wait = Some(FocusWait {
+      focused: host.focus_first_text_field(),
+      requested: true,
+      deadline: Instant::now() + FOCUS_TIMEOUT,
+    });
     return Ok(AppAction::Continue);
   }
   if pressed && event.code == KeyCode::Char('f') {
+    ui.reset_hints();
     ui.mode = AppMode::Hints;
-    ui.active_hints.clear();
-    ui.hint_input.clear();
-    ui.clear_status();
-    ui.dirty = true;
     host.request_link_hints();
     return Ok(AppAction::Continue);
   }
@@ -387,13 +498,25 @@ pub fn resolve_pending(
   host: &mut ServoHost,
   ui: &mut UiState,
 ) -> Vec<AppAction> {
+  let now = Instant::now();
+  if let Some(wait) = &input.focus_wait {
+    let no_field = wait.focused.get() == Some(false);
+    if no_field && wait.requested {
+      ui.set_status("No text field on this page");
+      // What was typed since was meant for the field.
+      input.held.clear();
+    }
+    if no_field || host.has_input_focus() || now >= wait.deadline {
+      input.focus_wait = None;
+    }
+  }
+
   let mut actions = Vec::new();
   let results: HashMap<InputEventId, InputEventResult> =
     host.take_handled().into_iter().collect();
   if input.pending.is_empty() {
     return actions;
   }
-  let now = Instant::now();
   for binding in std::mem::take(&mut input.pending) {
     match results.get(&binding.event_id) {
       Some(result) => {
@@ -439,22 +562,26 @@ fn run_binding(
       ui.prompt.clear();
       ui.dirty = true;
     }
-    KeyCode::Char('O') => {
-      ui.mode = AppMode::Command;
-      ui.prompt.set(&ui.url);
-      ui.dirty = true;
-    }
+    KeyCode::Char('O') => ui.edit_url(),
     KeyCode::Char('r') => {
       host.reload();
       ui.set_status("Reloading");
     }
     KeyCode::Char('H') => {
-      host.go_back();
-      ui.set_status("Back");
+      let went = host.go_back();
+      ui.set_status(if went {
+        "Back"
+      } else {
+        "No page to go back to"
+      });
     }
     KeyCode::Char('L') => {
-      host.go_forward();
-      ui.set_status("Forward");
+      let went = host.go_forward();
+      ui.set_status(if went {
+        "Forward"
+      } else {
+        "No page to go forward to"
+      });
     }
     KeyCode::Char('+') | KeyCode::Char('=') => {
       let new_zoom = (host.zoom() * 1.1).min(10.0);
@@ -468,9 +595,9 @@ fn run_binding(
       ui.zoom = host.zoom();
       ui.set_status(format!("Zoom {:.0}%", ui.zoom * 100.0));
     }
-    // Three terminal rows per step; negative dy scrolls the page down.
-    KeyCode::Char('j') => host.scroll_by_px(0.0, -3.0 * row_px),
-    KeyCode::Char('k') => host.scroll_by_px(0.0, 3.0 * row_px),
+    // Three terminal rows per step
+    KeyCode::Char('j') => host.scroll_page_by(3.0 * row_px),
+    KeyCode::Char('k') => host.scroll_page_by(-3.0 * row_px),
     KeyCode::Char('G') => host.scroll_to_bottom(),
     KeyCode::Char('g') => {
       let now = Instant::now();
@@ -492,85 +619,109 @@ pub fn handle_mouse_event(
   event: MouseEvent,
   host: &ServoHost,
   ui: &mut UiState,
+  input: &mut InputState,
   page_area: Rect,
   cell_px: (u32, u32),
 ) {
-  let col = event.column;
-  let row = event.row;
+  let (px_x, px_y) = page_px(event.column, event.row, page_area, cell_px);
+  let (step_x, step_y) = (3.0 * cell_px.0 as f32, 3.0 * cell_px.1 as f32);
 
-  // Check if within page area
-  if col >= page_area.x
-    && col < page_area.x + page_area.width
-    && row >= page_area.y
-    && row < page_area.y + page_area.height
-  {
-    let cell_x = col - page_area.x;
-    let cell_y = row - page_area.y;
-
-    // Pixel center of the target cell
-    let px_x = (cell_x as f32 + 0.5) * cell_px.0 as f32;
-    let px_y = (cell_y as f32 + 0.5) * cell_px.1 as f32;
-
+  // A button pressed in the page belongs to the page until it is released,
+  // wherever the pointer goes; otherwise the page never sees it come up.
+  if let Some(held) = input.page_button {
     match event.kind {
-      MouseEventKind::Moved => {
+      MouseEventKind::Drag(_) => {
+        host.send_mouse(px_x, px_y, None, false);
+        return;
+      }
+      MouseEventKind::Up(btn) if btn == held => {
+        host.send_mouse(px_x, px_y, Some(map_button(btn)), false);
+        input.page_button = None;
+        return;
+      }
+      _ => {}
+    }
+  }
+
+  if page_area.contains((event.column, event.row).into()) {
+    match event.kind {
+      MouseEventKind::Moved | MouseEventKind::Drag(_) => {
         host.send_mouse(px_x, px_y, None, false);
       }
       MouseEventKind::Down(btn) => {
-        if let Some(b) = map_button(btn) {
-          host.send_mouse(px_x, px_y, Some(b), true);
+        if ui.mode == AppMode::Hints {
+          leave_hints(host, ui, input);
         }
+        host.send_mouse(px_x, px_y, Some(map_button(btn)), true);
+        input.page_button = Some(btn);
       }
       MouseEventKind::Up(btn) => {
-        if let Some(b) = map_button(btn) {
-          host.send_mouse(px_x, px_y, Some(b), false);
-        }
+        host.send_mouse(px_x, px_y, Some(map_button(btn)), false);
       }
-      MouseEventKind::Drag(btn) => {
-        let b = map_button(btn);
-        host.send_mouse(px_x, px_y, b, true);
-      }
+      // Scrolling acts on whatever is under the pointer, so move it first.
       MouseEventKind::ScrollDown => {
-        host.scroll_by_px(0.0, -(3.0 * cell_px.1 as f32));
+        host.send_mouse(px_x, px_y, None, false);
+        host.scroll_by_px(0.0, -step_y);
       }
       MouseEventKind::ScrollUp => {
-        host.scroll_by_px(0.0, 3.0 * cell_px.1 as f32);
+        host.send_mouse(px_x, px_y, None, false);
+        host.scroll_by_px(0.0, step_y);
       }
       MouseEventKind::ScrollLeft => {
-        host.scroll_by_px(3.0 * cell_px.0 as f32, 0.0);
+        host.send_mouse(px_x, px_y, None, false);
+        host.scroll_by_px(step_x, 0.0);
       }
       MouseEventKind::ScrollRight => {
-        host.scroll_by_px(-(3.0 * cell_px.0 as f32), 0.0);
+        host.send_mouse(px_x, px_y, None, false);
+        host.scroll_by_px(-step_x, 0.0);
       }
     }
-  } else if row == 0
+  } else if event.row == 0
     && matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
   {
     // Clicking URL bar opens command mode prefilled with current URL
-    ui.mode = AppMode::Command;
-    ui.prompt.set(&ui.url);
-    ui.dirty = true;
+    if ui.mode == AppMode::Hints {
+      leave_hints(host, ui, input);
+    }
+    ui.edit_url();
   }
 }
 
-fn map_button(btn: MouseButton) -> Option<servo::MouseButton> {
+/// Page pixel at the center of a terminal cell, or of the page cell nearest to
+/// it.
+fn page_px(
+  col: u16,
+  row: u16,
+  page_area: Rect,
+  cell_px: (u32, u32),
+) -> (f32, f32) {
+  let center = |pos: u16, start: u16, len: u16, px: u32| {
+    let cell = pos.saturating_sub(start).min(len.saturating_sub(1));
+    (cell as f32 + 0.5) * px as f32
+  };
+  (
+    center(col, page_area.x, page_area.width, cell_px.0),
+    center(row, page_area.y, page_area.height, cell_px.1),
+  )
+}
+
+fn map_button(btn: MouseButton) -> servo::MouseButton {
   match btn {
-    MouseButton::Left => Some(servo::MouseButton::Left),
-    MouseButton::Middle => Some(servo::MouseButton::Middle),
-    MouseButton::Right => Some(servo::MouseButton::Right),
+    MouseButton::Left => servo::MouseButton::Left,
+    MouseButton::Middle => servo::MouseButton::Middle,
+    MouseButton::Right => servo::MouseButton::Right,
   }
 }
 
 pub fn handle_paste(text: &str, host: &ServoHost, ui: &mut UiState) {
   match ui.mode {
     AppMode::Command => {
-      ui.prompt.insert_str(text);
+      // A copied URL often drags a line break along.
+      let line: String = text.chars().filter(|c| !c.is_control()).collect();
+      ui.prompt.insert_str(&line);
       ui.dirty = true;
     }
-    AppMode::Normal | AppMode::Hints => {
-      for c in text.chars() {
-        host.send_char(c);
-      }
-    }
+    AppMode::Normal | AppMode::Hints => host.paste(text),
   }
 }
 
@@ -649,5 +800,43 @@ fn code_for_char(c: char) -> Code {
     '.' | '>' => Code::Period,
     '/' | '?' => Code::Slash,
     _ => Code::Unidentified,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn test_page_px_clamps_to_the_page() {
+    let area = Rect::new(0, 1, 10, 5);
+    assert_eq!(page_px(0, 1, area, (8, 16)), (4.0, 8.0));
+    assert_eq!(page_px(9, 5, area, (8, 16)), (76.0, 72.0));
+    // The URL bar above and the status line below
+    assert_eq!(page_px(3, 0, area, (8, 16)), (28.0, 8.0));
+    assert_eq!(page_px(12, 6, area, (8, 16)), (76.0, 72.0));
+  }
+
+  #[test]
+  fn test_keys_wait_for_the_mode_they_were_typed_for() {
+    let mut ui = UiState::new("about:blank");
+    let mut input = InputState::new(16);
+    assert!(!input.must_hold(&ui));
+
+    let focused = Rc::new(Cell::new(None));
+    input.focus_wait = Some(FocusWait {
+      focused,
+      requested: true,
+      deadline: Instant::now(),
+    });
+    assert!(input.must_hold(&ui), "waiting for a field to take focus");
+    input.focus_wait = None;
+
+    ui.mode = AppMode::Hints;
+    assert!(input.must_hold(&ui), "waiting for the hints");
+    ui.active_hints = vec!["a".to_string()];
+    assert!(!input.must_hold(&ui));
+    ui.mode = AppMode::Command;
+    assert!(!input.must_hold(&ui));
   }
 }

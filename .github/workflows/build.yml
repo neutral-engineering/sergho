@@ -74,7 +74,7 @@ jobs:
         run: |
           bin="target/${{ matrix.target }}/dist/sergho"
           "$bin" --version
-          "$bin" --screenshot smoke.png "file://$PWD/scratch/test_input.html"
+          "$bin" --screenshot smoke.png "file://$PWD/tests/fixtures/test_input.html"
           test -s smoke.png
 
       - uses: actions/upload-artifact@v7

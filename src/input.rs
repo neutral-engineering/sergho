@@ -14,7 +14,7 @@ use servo::{
 use url::Url;
 
 use crate::menu::SelectMenu;
-use crate::servo_host::ServoHost;
+use crate::servo_host::{ServoHost, VisualReply};
 use crate::ui::{AppMode, UiState};
 
 pub enum AppAction {
@@ -84,20 +84,33 @@ impl InputState {
       .min()
   }
 
+  /// Note a press of `g`. True if it completes `gg`.
+  fn second_g(&mut self) -> bool {
+    let now = Instant::now();
+    let second = self
+      .last_g_time
+      .take()
+      .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
+    if !second {
+      self.last_g_time = Some(now);
+    }
+    second
+  }
+
   /// True while an earlier key is still on its way to changing what the next
-  /// one means: `o` before the prompt opens, `f` before the hints arrive, `i`
+  /// one means: `o` before the prompt opens, `V` before the mode starts, `f` before the hints arrive, `i`
   /// before the field has focus. Acting on the next key now would run it as a
   /// binding, so typing "oquit" fast would quit.
   fn must_hold(&self, ui: &UiState) -> bool {
     match ui.mode {
-      AppMode::Command | AppMode::Select => false,
+      AppMode::Command | AppMode::Select | AppMode::Visual => false,
       AppMode::Hints => ui.active_hints.is_empty(),
       AppMode::Normal => {
         self.focus_wait.is_some()
           || self
             .pending
             .iter()
-            .any(|p| matches!(p.code, KeyCode::Char('o' | 'O')))
+            .any(|p| matches!(p.code, KeyCode::Char('o' | 'O' | 'V')))
       }
     }
   }
@@ -124,6 +137,43 @@ pub fn cancel_menu(host: &ServoHost, ui: &mut UiState) {
   }
 }
 
+/// Leave visual mode, if in it, and clear the selection.
+pub fn leave_visual(host: &ServoHost, ui: &mut UiState) {
+  if ui.mode == AppMode::Visual {
+    host.visual_exit();
+    ui.close_visual();
+  }
+}
+
+/// Apply what the page answered in visual mode. Returns the text to copy.
+pub fn visual_replied(
+  replies: Vec<VisualReply>,
+  ui: &mut UiState,
+) -> Option<String> {
+  let mut yanked = None;
+  for reply in replies {
+    match reply {
+      VisualReply::Yanked(text) => yanked = Some(text),
+      // A late answer after leaving the mode
+      _ if ui.mode != AppMode::Visual => {}
+      VisualReply::State(state) => {
+        ui.visual = Some(state);
+        ui.dirty = true;
+      }
+      VisualReply::Nothing => {
+        let started = ui.visual.is_some();
+        ui.close_visual();
+        ui.set_status(if started {
+          "The page changed"
+        } else {
+          "No text to select"
+        });
+      }
+    }
+  }
+  yanked
+}
+
 /// Show or remove the menu after a `<select>` opened or closed.
 pub fn select_changed(
   host: &ServoHost,
@@ -135,6 +185,7 @@ pub fn select_changed(
   let Some(request) = host.open_select() else {
     return;
   };
+  leave_visual(host, ui);
   // Do not pull the prompt away from someone typing in it.
   let menu = (ui.mode != AppMode::Command)
     .then(|| SelectMenu::new(request, page_area, cell_px))
@@ -277,6 +328,10 @@ pub fn handle_key_event(
       cancel_menu(host, ui);
       return Ok(AppAction::Continue);
     }
+    if ui.mode == AppMode::Visual {
+      leave_visual(host, ui);
+      return Ok(AppAction::Continue);
+    }
     return Ok(AppAction::Quit);
   }
 
@@ -302,7 +357,48 @@ fn dispatch_key(
       handle_select_key(event, host, ui);
       Ok(AppAction::Continue)
     }
+    AppMode::Visual => {
+      handle_visual_key(event, host, ui, input);
+      Ok(AppAction::Continue)
+    }
     AppMode::Normal => handle_normal_key(event, host, ui, input),
+  }
+}
+
+/// None of these reach the page.
+fn handle_visual_key(
+  event: KeyEvent,
+  host: &ServoHost,
+  ui: &mut UiState,
+  input: &mut InputState,
+) {
+  if event.kind == KeyEventKind::Release
+    || event.modifiers.intersects(
+      KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+    )
+  {
+    return;
+  }
+  // The release and modifier keys around a `g` do not come between two.
+  if !matches!(event.code, KeyCode::Char('g') | KeyCode::Modifier(_)) {
+    input.last_g_time = None;
+  }
+  match event.code {
+    KeyCode::Char('j') | KeyCode::Down => host.visual_move(1),
+    KeyCode::Char('k') | KeyCode::Up => host.visual_move(-1),
+    KeyCode::Char('J') => host.visual_move(5),
+    KeyCode::Char('K') => host.visual_move(-5),
+    KeyCode::Char('g') if input.second_g() => host.visual_jump(false),
+    KeyCode::Char('G') => host.visual_jump(true),
+    KeyCode::Char('o') => host.visual_swap(),
+    KeyCode::Char('y') => {
+      host.visual_yank();
+      ui.close_visual();
+    }
+    // A held V must not leave the mode it started.
+    KeyCode::Char('V') if event.kind == KeyEventKind::Repeat => {}
+    KeyCode::Char('V') | KeyCode::Esc => leave_visual(host, ui),
+    _ => {}
   }
 }
 
@@ -583,6 +679,7 @@ fn is_bound(code: KeyCode) -> bool {
       | KeyCode::Char('o')
       | KeyCode::Char('O')
       | KeyCode::Char('r')
+      | KeyCode::Char('V')
       | KeyCode::Char('y')
       | KeyCode::Char('H')
       | KeyCode::Char('L')
@@ -680,6 +777,10 @@ fn run_binding(
       host.reload();
       ui.set_status("Reloading");
     }
+    KeyCode::Char('V') => {
+      ui.enter_visual();
+      host.visual_enter();
+    }
     KeyCode::Char('y') => host.copy_selection_or_url(),
     KeyCode::Char('H') => {
       let went = host.go_back();
@@ -713,16 +814,7 @@ fn run_binding(
     KeyCode::Char('j') => host.scroll_page_by(3.0 * row_px),
     KeyCode::Char('k') => host.scroll_page_by(-3.0 * row_px),
     KeyCode::Char('G') => host.scroll_to_bottom(),
-    KeyCode::Char('g') => {
-      let now = Instant::now();
-      match input.last_g_time {
-        Some(prev) if now.duration_since(prev) < Duration::from_millis(500) => {
-          host.scroll_to_top();
-          input.last_g_time = None;
-        }
-        _ => input.last_g_time = Some(now),
-      }
-    }
+    KeyCode::Char('g') if input.second_g() => host.scroll_to_top(),
     _ => {}
   }
   AppAction::Continue
@@ -771,6 +863,7 @@ pub fn handle_mouse_event(
         if ui.mode == AppMode::Hints {
           leave_hints(host, ui, input);
         }
+        leave_visual(host, ui);
         host.send_mouse(px_x, px_y, Some(map_button(btn)), true);
         input.page_button = Some(btn);
       }
@@ -801,6 +894,7 @@ pub fn handle_mouse_event(
     if ui.mode == AppMode::Hints {
       leave_hints(host, ui, input);
     }
+    leave_visual(host, ui);
     ui.edit_url();
   }
 }
@@ -840,7 +934,7 @@ pub fn handle_paste(text: &str, host: &ServoHost, ui: &mut UiState) {
       ui.dirty = true;
     }
     AppMode::Normal | AppMode::Hints => host.paste(text),
-    AppMode::Select => {}
+    AppMode::Select | AppMode::Visual => {}
   }
 }
 
@@ -957,5 +1051,40 @@ mod tests {
     assert!(!input.must_hold(&ui));
     ui.mode = AppMode::Command;
     assert!(!input.must_hold(&ui));
+  }
+
+  #[test]
+  fn test_visual_replies() {
+    use crate::servo_host::VisualState;
+    let state = || {
+      VisualReply::State(VisualState {
+        anchor: 0,
+        cursor: 1,
+        count: 2,
+        preview: String::new(),
+      })
+    };
+    let mut ui = UiState::new("about:blank");
+    ui.enter_visual();
+    assert_eq!(visual_replied(vec![state()], &mut ui), None);
+    assert_eq!(ui.visual.as_ref().map(|v| v.cursor), Some(1));
+    visual_replied(vec![VisualReply::Nothing], &mut ui);
+    assert!(ui.mode == AppMode::Normal && ui.visual.is_none());
+
+    // `y` leaves the mode before the text arrives, and `V` may follow.
+    let late = vec![state(), VisualReply::Yanked("text".to_string())];
+    assert_eq!(visual_replied(late, &mut ui).as_deref(), Some("text"));
+    assert!(ui.visual.is_none());
+    ui.enter_visual();
+    let both = vec![VisualReply::Yanked("text".to_string()), state()];
+    assert_eq!(visual_replied(both, &mut ui).as_deref(), Some("text"));
+    assert!(ui.visual.is_some());
+  }
+
+  #[test]
+  fn test_gg_takes_two() {
+    let mut input = InputState::new(16);
+    let pressed: Vec<bool> = (0..4).map(|_| input.second_g()).collect();
+    assert_eq!(pressed, [false, true, false, true]);
   }
 }

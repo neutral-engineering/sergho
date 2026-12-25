@@ -46,6 +46,9 @@ const BLANK_TARGET_JS: &str = r#"
   }, true);
 "#;
 
+/// The page side of visual mode, a function; see the file.
+const VISUAL_JS: &str = include_str!("js/visual.js");
+
 /// Called from Servo's worker threads; `Send + Sync` as required by
 /// `EventLoopWaker` (embedder-traits/lib.rs:239). Ends `ServoHost::wait`
 /// through a socket pair, so the main loop sleeps until there is work.
@@ -110,6 +113,62 @@ pub enum Wake {
 /// clipboard, and after a paste may read it. Browsers use a similar limit for
 /// "transient activation".
 const CLIPBOARD_WINDOW: Duration = Duration::from_secs(5);
+
+/// The blocks of text selected in visual mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualState {
+  /// Indices of the blocks at the two ends of the selection; the cursor is
+  /// the end that moves.
+  pub anchor: usize,
+  pub cursor: usize,
+  /// How many blocks the page has.
+  pub count: usize,
+  /// The start of the cursor block's text.
+  pub preview: String,
+}
+
+/// What the page answered to a visual mode call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VisualReply {
+  State(VisualState),
+  Yanked(String),
+  /// There is no text, or the page that was being selected from is gone.
+  Nothing,
+}
+
+impl VisualReply {
+  fn parse(value: Result<JSValue, JavaScriptEvaluationError>) -> Self {
+    match value.as_ref() {
+      Ok(JSValue::Array(items)) => match &items[..] {
+        // Without control characters: they could act on the shell or editor
+        // this is pasted into.
+        [JSValue::String(text)] => Self::Yanked(
+          text
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect(),
+        ),
+        [
+          JSValue::Number(anchor),
+          JSValue::Number(cursor),
+          JSValue::Number(count),
+          JSValue::String(preview),
+        ] => Self::State(VisualState {
+          anchor: *anchor as usize,
+          cursor: *cursor as usize,
+          count: *count as usize,
+          preview: preview.clone(),
+        }),
+        _ => Self::Nothing,
+      },
+      Ok(_) => Self::Nothing,
+      Err(error) => {
+        log::warn!("visual mode script failed: {error:?}");
+        Self::Nothing
+      }
+    }
+  }
+}
 
 /// Clipboard for page content.
 ///
@@ -310,6 +369,7 @@ pub struct ServoHost {
   /// Where a script asks for a real click; see `activate_link_hint`.
   pending_click: Rc<Cell<Option<DevicePoint>>>,
   pending_link_hints: Rc<RefCell<Option<Vec<String>>>>,
+  visual_replies: Rc<RefCell<Vec<VisualReply>>>,
 }
 
 #[allow(dead_code)]
@@ -400,6 +460,7 @@ impl ServoHost {
       clicked: Cell::new(false),
       pending_click: Rc::new(Cell::new(None)),
       pending_link_hints: Rc::new(RefCell::new(None)),
+      visual_replies: Rc::default(),
     })
   }
 
@@ -840,6 +901,60 @@ impl ServoHost {
     self.evaluate_javascript("window.requestAnimationFrame(() => {})", |_| {});
   }
 
+  /// Start visual mode at the block under the mouse or, if there is none, at
+  /// the first one in view. This and the other `visual_*` calls are answered
+  /// through `take_visual_replies`, in order.
+  pub fn visual_enter(&self) {
+    let p = self.mouse_pos.get();
+    // The origin means that the mouse was never over the page.
+    if p == DevicePoint::zero() {
+      self.visual("'enter'");
+    } else {
+      self.visual(&format!("'enter', {}, {}", p.x, p.y));
+    }
+  }
+
+  /// Move the cursor by `delta` blocks.
+  pub fn visual_move(&self, delta: i32) {
+    self.visual(&format!("'move', {delta}"));
+  }
+
+  /// Move the cursor to the first or the last block.
+  pub fn visual_jump(&self, last: bool) {
+    self.visual(&format!("'jump', {last}"));
+  }
+
+  /// Swap the anchor and the cursor.
+  pub fn visual_swap(&self) {
+    self.visual("'swap'");
+  }
+
+  /// Leave visual mode, answering with the selected text.
+  pub fn visual_yank(&self) {
+    self.visual("'yank'");
+  }
+
+  /// Leave visual mode and clear the selection. No answer.
+  pub fn visual_exit(&self) {
+    self.evaluate_javascript(format!("({VISUAL_JS})('exit')"), |_| {});
+  }
+
+  pub fn take_visual_replies(&self) -> Vec<VisualReply> {
+    self.visual_replies.take()
+  }
+
+  fn visual(&self, args: &str) {
+    let replies = self.visual_replies.clone();
+    let clipboard = self.clipboard.clone();
+    self.evaluate_javascript(format!("({VISUAL_JS})({args})"), move |value| {
+      let reply = VisualReply::parse(value);
+      if let VisualReply::Yanked(text) = &reply {
+        clipboard.text.replace(text.clone());
+      }
+      replies.borrow_mut().push(reply);
+    });
+  }
+
   /// Request asynchronous generation and display of link hints.
   pub fn request_link_hints(&self) {
     *self.pending_link_hints.borrow_mut() = None;
@@ -1119,11 +1234,88 @@ mod tests {
     assert!(!readable(&waker), "one reset clears any number of wakes");
   }
 
+  /// Pump until the page has given `n` answers; returns the last one.
+  fn visual_reply(host: &mut ServoHost, n: usize) -> VisualReply {
+    let start = Instant::now();
+    let mut replies = Vec::new();
+    while replies.len() < n {
+      host.pump();
+      replies.append(&mut host.take_visual_replies());
+      assert!(start.elapsed() < Duration::from_secs(10), "no answer");
+      std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(replies.len(), n);
+    replies.pop().unwrap()
+  }
+
+  fn check_visual_mode(host: &mut ServoHost) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("tests/fixtures/visual.html");
+    host.load(Url::from_file_path(path).unwrap());
+    let start = Instant::now();
+    while host.title().as_deref() != Some("SERGHO-VISUAL-READY")
+      || host.load_status() != LoadStatus::Complete
+    {
+      host.pump();
+      std::thread::sleep(Duration::from_millis(5));
+      assert!(start.elapsed() < Duration::from_secs(10), "loading");
+    }
+    let state = |host: &mut ServoHost, n| match visual_reply(host, n) {
+      VisualReply::State(s) => (s.anchor, s.cursor, s.count, s.preview),
+      other => panic!("{other:?}"),
+    };
+    let text = |host: &mut ServoHost| match visual_reply(host, 1) {
+      VisualReply::Yanked(text) => text,
+      other => panic!("{other:?}"),
+    };
+
+    host.visual_enter();
+    let entered = state(host, 1);
+    let count = entered.2;
+    assert_eq!(entered, (0, 0, 14, "Heading one".to_string()));
+    host.visual_move(1);
+    host.visual_move(1);
+    let second = state(host, 2);
+    assert_eq!((second.0, second.1), (0, 2));
+    assert_eq!(second.3, "Second paragraph.");
+    host.visual_yank();
+    assert_eq!(
+      text(host),
+      "Heading one\nFirst paragraph with bold text.\nSecond paragraph."
+    );
+
+    // Backwards from the end, over every kind of block
+    host.visual_enter();
+    state(host, 1);
+    host.visual_jump(true);
+    assert_eq!(state(host, 1).1, count - 1);
+    host.visual_swap();
+    let swapped = state(host, 1);
+    assert_eq!((swapped.0, swapped.1), (count - 1, 0));
+    host.visual_move(3);
+    assert_eq!(state(host, 1).3, "loose text");
+    host.visual_yank();
+    assert_eq!(
+      text(host),
+      "loose text\ninside\ntail\nItem\nline one\nline two\nafter a gap\n\
+       fn main() {\n  code();\n}\nA1\tB1\nA2\tB2"
+    );
+
+    // Nothing is left behind, and the page has to be entered again.
+    host.visual_move(1);
+    assert_eq!(visual_reply(host, 1), VisualReply::Nothing);
+    host.visual_enter();
+    state(host, 1);
+    host.visual_exit();
+    host.visual_yank();
+    assert_eq!(visual_reply(host, 1), VisualReply::Nothing);
+  }
+
   #[test]
   fn test_servo_handled_status_on_input_vs_body() {
     let size = PhysicalSize::new(800, 600);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-      .join("scratch/test_input.html");
+      .join("tests/fixtures/test_input.html");
     let url = format!("file://{}", path.display());
     let mut host = ServoHost::new(&url, size).expect("ServoHost::new");
 
@@ -1210,7 +1402,7 @@ mod tests {
     // 5. Navigate to test_events.html and verify keydown and keyup for various
     //    keys
     let events_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-      .join("scratch/test_events.html");
+      .join("tests/fixtures/test_events.html");
     let events_url =
       url::Url::parse(&format!("file://{}", events_path.display())).unwrap();
     host.load(events_url);
@@ -1354,5 +1546,8 @@ mod tests {
       host.has_input_focus(),
       "Activating input hint should focus the input"
     );
+
+    // One Servo per process, so this shares ours.
+    check_visual_mode(&mut host);
   }
 }

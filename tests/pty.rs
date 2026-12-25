@@ -562,6 +562,39 @@ fn select_menu_and_clipboard() {
   assert!(find(&run.screen.bytes, b"[apple]").is_none());
 }
 
+/// The keys are sent in one write: none may run as another mode's binding or
+/// reach the page.
+#[test]
+fn visual_mode_yanks_text() {
+  let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+  let mut sergho = Sergho::spawn("visual.html", false);
+  sergho.wait_until("the fixture's title and a page frame", |s| {
+    find(&s.bytes, b"SERGHO-VISUAL-READY").is_some() && s.frames.len() >= 2
+  });
+  sergho.send(b"Vjj");
+  // Only changed cells are drawn again; "Heading one" had the "e" here.
+  sergho.wait_until("the third block's text", |s| {
+    find(&s.bytes, b"cond paragraph.").is_some()
+  });
+  sergho.send(b"y");
+  sergho.wait_until("the yanked text", |s| copied(s).len() == 1);
+  // From the first block to the last, and back out without copying
+  // (a bare ESC before the V would read as Alt+V).
+  sergho.send(b"VGogg\x1b[27u");
+  sergho.send(b"VGy");
+  sergho.wait_until("the second yank", |s| copied(s).len() == 2);
+  sergho.send(b"q");
+  let run = sergho.finish();
+  assert!(run.status.success(), "sergho exited with {}", run.status);
+  let copied = copied(&run.screen);
+  assert_eq!(
+    copied[0],
+    "Heading one\nFirst paragraph with bold text.\nSecond paragraph."
+  );
+  assert!(copied[1].starts_with("Heading one\n"), "{copied:?}");
+  assert!(copied[1].ends_with("A2\tB2"), "{copied:?}");
+}
+
 #[test]
 fn hangup_removes_frame_files() {
   let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

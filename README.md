@@ -158,6 +158,7 @@ runs, so a site with its own `j`/`k` shortcuts keeps them.
 | `Esc` | leave a text field |
 | `H` / `L` | back / forward |
 | `r` | reload |
+| `V` | select text (see [selecting text](#selecting-text)) |
 | `y` | copy the page's selected text, or its address if nothing is selected |
 | `j` / `k` | scroll down / up |
 | `gg` / `G` | top / bottom of the page |
@@ -179,6 +180,20 @@ A drop-down opens as a menu in the terminal: `j` / `k` or the arrows move,
 another letter jumps to the next option that starts with it, `Enter` or a click
 chooses, `Esc` cancels. Where several options can be chosen, `Space` toggles
 one and `Enter` is done.
+
+## selecting text
+
+`V` starts visual mode at the block of text under the mouse, or the first one
+in view. A block is a paragraph, a list item, a table cell and the like.
+
+| Key | Action |
+|---|---|
+| `j` / `k` | extend or shrink the selection by a block |
+| `J` / `K` | the same by five blocks |
+| `gg` / `G` | extend to the first / last block of the page |
+| `o` | move the other end instead |
+| `y` | copy the text and leave |
+| `Esc`, `V` or `Ctrl+C` | leave without copying |
 
 ## clipboard
 
@@ -203,7 +218,7 @@ quick way to check that Servo and Mesa work on your machine.
 - saved history, bookmarks and settings (the sqlite part of the goal)
 - a cell-based renderer for tmux and for terminals without kitty graphics
 - other terminals: wezterm uses an experimental direct-placement path, and `--graphics direct` or `kitty` will try any terminal; all of them need kitty graphics with shared-memory transfer
-- selecting page text with the mouse or keyboard
+- selecting page text with the mouse, or less than a block of it
 - find in page, downloads, a reader mode
 
 # process

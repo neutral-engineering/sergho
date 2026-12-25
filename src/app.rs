@@ -13,14 +13,15 @@ use ratatui::layout::Rect;
 use crate::GraphicsMode;
 use crate::input::{
   AppAction, InputState, cancel_menu, handle_key_event, handle_mouse_event,
-  handle_paste, hints_arrived, replay_held, resolve_pending, select_changed,
+  handle_paste, hints_arrived, leave_visual, replay_held, resolve_pending,
+  select_changed, visual_replied,
 };
 use crate::servo_host::{ServoHost, Wake};
 use crate::term::Session;
 use crate::term::caps::{Caps, query_cell_px};
 use crate::term::kitty::{KittyRenderer, Placement};
 use crate::term::render::PageRenderer;
-use crate::ui::{UiState, draw_ui};
+use crate::ui::{AppMode, UiState, draw_ui};
 
 static TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -311,6 +312,14 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
       }
     }
 
+    if let Some(text) = visual_replied(host.take_visual_replies(), &mut ui) {
+      let (start, message) = yank(&text);
+      if !start.is_empty() {
+        session.write_clipboard(start)?;
+      }
+      ui.set_status(message);
+    }
+
     // Update pointer shape via OSC 22
     session.set_cursor_shape(host.cursor());
 
@@ -320,9 +329,14 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
       && ui.url != url.as_str()
     {
       cancel_menu(&host, &mut ui);
+      leave_visual(&host, &mut ui);
       ui.url = url.into();
       ui.loading_url = None;
       ui.dirty = true;
+    }
+    if load_completed && ui.mode == AppMode::Visual {
+      // Ends the mode if this is another page under the same address
+      host.visual_move(0);
     }
     if load_completed && ui.loading_url.take().is_some() {
       ui.dirty = true;
@@ -423,6 +437,22 @@ fn copied_message(text: &str) -> String {
   format!("Copied: {words}")
 }
 
+/// What to copy of text yanked in visual mode, and what to say about it.
+fn yank(text: &str) -> (&str, String) {
+  if text.len() > MAX_COPY_BYTES {
+    let mut end = MAX_COPY_BYTES;
+    while !text.is_char_boundary(end) {
+      end -= 1;
+    }
+    return (&text[..end], "Yanked only the first 1 MiB".to_string());
+  }
+  let message = match text.lines().count() {
+    0 | 1 => format!("Yanked {} characters", text.chars().count()),
+    lines => format!("Yanked {lines} lines"),
+  };
+  (text, message)
+}
+
 /// Draw the URL bar and the status line in one synchronized update.
 fn draw_chrome<B: Backend<Error = io::Error> + Write>(
   terminal: &mut Terminal<B>,
@@ -500,7 +530,17 @@ fn apply_action(
 
 #[cfg(test)]
 mod tests {
-  use super::{cell_size_fits, copied_message};
+  use super::{MAX_COPY_BYTES, cell_size_fits, copied_message, yank};
+
+  #[test]
+  fn test_yank_message_and_limit() {
+    assert_eq!(yank("añb"), ("añb", "Yanked 3 characters".to_string()));
+    assert_eq!(yank("a\nb\n\nc").1, "Yanked 4 lines");
+    let long = format!("a{}", "é".repeat(MAX_COPY_BYTES / 2));
+    let (start, message) = yank(&long);
+    assert_eq!(start.len(), MAX_COPY_BYTES - 1);
+    assert!(message.contains("first 1 MiB"));
+  }
 
   #[test]
   fn test_copied_message_is_short_and_on_one_line() {

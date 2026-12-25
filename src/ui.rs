@@ -8,6 +8,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use servo::LoadStatus;
 
 use crate::menu::SelectMenu;
+use crate::servo_host::VisualState;
 use crate::term::render::PageRenderer;
 
 // The n.e. palette: the dark variant of https://neutral.engineering.
@@ -32,6 +33,8 @@ pub enum AppMode {
   Hints,
   /// The menu of a `<select>` is open.
   Select,
+  /// Selecting blocks of the page's text.
+  Visual,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -159,6 +162,8 @@ pub struct UiState {
   pub active_hints: Vec<String>,
   /// Set exactly while `mode` is `Select`.
   pub menu: Option<SelectMenu>,
+  /// The selection in visual mode, once the page has answered.
+  pub visual: Option<VisualState>,
   pub status_msg: Option<(String, Instant)>,
   pub url: String,
   /// The address the user asked for, until Servo gets there.
@@ -178,6 +183,7 @@ impl UiState {
       hint_input: String::new(),
       active_hints: Vec::new(),
       menu: None,
+      visual: None,
       status_msg: None,
       url: url.to_string(),
       loading_url: None,
@@ -216,6 +222,19 @@ impl UiState {
   pub fn close_menu(&mut self) {
     if self.menu.take().is_some() {
       self.mode = AppMode::Normal;
+      self.dirty = true;
+    }
+  }
+
+  pub fn enter_visual(&mut self) {
+    self.mode = AppMode::Visual;
+    self.clear_status();
+  }
+
+  pub fn close_visual(&mut self) {
+    if self.mode == AppMode::Visual {
+      self.mode = AppMode::Normal;
+      self.visual = None;
       self.dirty = true;
     }
   }
@@ -348,6 +367,28 @@ pub fn draw_ui<R: PageRenderer>(
         status_area,
       );
     }
+    AppMode::Visual => {
+      let badge = Style::default().fg(GOLD).add_modifier(Modifier::BOLD);
+      let mut line = vec![Span::styled("-- VISUAL -- ", badge)];
+      if let Some(v) = &state.visual {
+        let selected = v.anchor.abs_diff(v.cursor) + 1;
+        line.push(Span::raw(format!(
+          "block {} of {} ({selected} selected)  ",
+          v.cursor + 1,
+          v.count
+        )));
+        let used: usize = line.iter().map(Span::width).sum();
+        let room = usize::from(status_area.width).saturating_sub(used);
+        line.push(Span::styled(
+          shorten(&v.preview, room),
+          Style::default().fg(MUTED),
+        ));
+      }
+      f.render_widget(
+        Paragraph::new(Line::from(line)).style(bar()),
+        status_area,
+      );
+    }
     AppMode::Normal => {
       let (mode_badge, default_hints) = if state.has_input_focus {
         (
@@ -373,7 +414,7 @@ pub fn draw_ui<R: PageRenderer>(
               .add_modifier(Modifier::BOLD),
           ),
           Span::styled(
-            " [o] open [O] edit [f] hints [r] reload [H/L] back/fwd [j/k] scroll [i] input [y] copy [+/-] zoom [q] quit",
+            " [o] open [O] edit [f] hints [r] reload [H/L] back/fwd [j/k] scroll [i] input [V] select [y] copy [+/-] zoom [q] quit",
             Style::default().fg(MUTED),
           ),
         )
@@ -403,6 +444,27 @@ pub fn draw_ui<R: PageRenderer>(
   }
 
   page_area
+}
+
+/// The start of `text` that fits in `width` columns, with an ellipsis if some
+/// of it does not.
+fn shorten(text: &str, width: usize) -> String {
+  if Span::raw(text).width() <= width {
+    return text.to_string();
+  }
+  let mut short = String::new();
+  let mut used = 1; // the ellipsis
+  for c in text.chars() {
+    used += Span::raw(c.to_string()).width();
+    if used > width {
+      break;
+    }
+    short.push(c);
+  }
+  if width > 0 {
+    short.push('…');
+  }
+  short
 }
 
 /// Draw the menu over the page's cells.
@@ -480,10 +542,17 @@ mod tests {
       (AppMode::Normal, true),
       (AppMode::Command, false),
       (AppMode::Hints, false),
+      (AppMode::Visual, false),
     ] {
       let mut s = UiState::new("https://neutral.engineering/");
       s.mode = mode;
       s.has_input_focus = focus;
+      s.visual = Some(VisualState {
+        anchor: 13,
+        cursor: 11,
+        count: 87,
+        preview: "text ".repeat(60),
+      });
       s.zoom = 1.5;
       s.prompt.set("example.com");
       states.push(s);
@@ -562,6 +631,32 @@ mod tests {
     s.mode = AppMode::Hints;
     let buf = draw(&s);
     assert_eq!((buf[(1, last)].fg, buf[(1, last)].bg), (INK, GOLD));
+  }
+
+  #[test]
+  fn test_visual_status() {
+    let mut s = UiState::new("https://neutral.engineering/");
+    s.enter_visual();
+    s.visual = Some(VisualState {
+      anchor: 13,
+      cursor: 11,
+      count: 87,
+      preview: "日本語 ".repeat(30),
+    });
+    let buf = draw(&s);
+    let row: String = (0..120).map(|x| buf[(x, 5)].symbol()).collect();
+    assert!(
+      row.starts_with("-- VISUAL -- block 12 of 87 (3 selected)  日"),
+      "{row}"
+    );
+    assert!(row.trim_end().ends_with('…'), "{row}");
+    s.close_visual();
+    assert!(s.mode == AppMode::Normal && s.visual.is_none());
+
+    assert_eq!(shorten("abc", 3), "abc");
+    assert_eq!(shorten("abcd", 3), "ab…");
+    assert_eq!(shorten("日本", 3), "日…");
+    assert_eq!(shorten("ab", 0), "");
   }
 
   #[test]

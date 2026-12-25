@@ -8,22 +8,24 @@ use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use euclid::Scale;
 use servo::{
   ClipboardDelegate, Code, Cursor, DevicePoint, DeviceVector2D,
   EditingActionEvent, EmbedderControl, EmbedderControlId, EventLoopWaker,
-  InputEvent, InputEventId, InputEventResult, JSValue,
+  InputEvent, InputEventId, InputEventResult, InputMethodType, JSValue,
   JavaScriptEvaluationError, Key, KeyState, KeyboardEvent, LoadStatus,
   Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
   MouseMoveEvent, Opts, Preferences, RenderingContext, RgbaImage, Scroll,
-  Servo, ServoBuilder, SoftwareRenderingContext, StringRequest,
+  SelectElement, Servo, ServoBuilder, SoftwareRenderingContext, StringRequest,
   UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate,
   WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
+
+use crate::menu::SelectRequest;
 
 // GL enums for `ServoHost::render`; gleam is not a direct dependency.
 const GL_RGBA: u32 = 0x1908;
@@ -104,12 +106,58 @@ pub enum Wake {
   Hangup,
 }
 
-/// Clipboard for page content. Copies stay inside sergho; text pasted into
-/// the terminal is handed to the one paste event it causes.
+/// How long after a key press or click a page may write to the system
+/// clipboard, and after a paste may read it. Browsers use a similar limit for
+/// "transient activation".
+const CLIPBOARD_WINDOW: Duration = Duration::from_secs(5);
+
+/// Clipboard for page content.
+///
+/// Servo asks no permission for `navigator.clipboard`, so the limits are here:
+/// pages reach the system clipboard only in response to the user, and read
+/// only what the user pastes.
 #[derive(Default)]
 struct Clipboard {
+  /// The last text copied by a page, for Ctrl+V within sergho.
   text: RefCell<String>,
-  terminal_paste: RefCell<Option<String>>,
+  /// Text on its way to the system clipboard.
+  copied: RefCell<Option<String>>,
+  /// The last key press or click the page got.
+  user_input: Cell<Option<Instant>>,
+  /// Text pasted into the terminal, for the one paste event it causes.
+  terminal_paste: RefCell<Option<(String, Instant)>>,
+  /// When Ctrl+V or Cmd+V last went to the page.
+  paste_key: Cell<Option<Instant>>,
+  /// A password field has focus. Servo lets Ctrl+X copy from it.
+  in_password: Cell<bool>,
+}
+
+impl Clipboard {
+  /// The text the user just pasted, if any. Good for one read.
+  fn take_paste(&self) -> Option<String> {
+    let recent = |at: Instant| at.elapsed() < CLIPBOARD_WINDOW;
+    if let Some((text, at)) = self.terminal_paste.borrow_mut().take()
+      && recent(at)
+    {
+      return Some(text);
+    }
+    let pressed = self.paste_key.take().is_some_and(recent);
+    pressed.then(|| self.text.borrow().clone())
+  }
+
+  fn copy(&self, text: String) {
+    if self.in_password.get() {
+      return;
+    }
+    if self
+      .user_input
+      .get()
+      .is_some_and(|at| at.elapsed() < CLIPBOARD_WINDOW)
+    {
+      *self.copied.borrow_mut() = Some(text.clone());
+    }
+    *self.text.borrow_mut() = text;
+  }
 }
 
 impl ClipboardDelegate for Clipboard {
@@ -118,12 +166,14 @@ impl ClipboardDelegate for Clipboard {
   }
 
   fn get_text(&self, _webview: WebView, request: StringRequest) {
-    let pasted = self.terminal_paste.borrow_mut().take();
-    request.success(pasted.unwrap_or_else(|| self.text.borrow().clone()));
+    match self.take_paste() {
+      Some(text) => request.success(text),
+      None => request.failure("The user did not paste".to_string()),
+    }
   }
 
   fn set_text(&self, _webview: WebView, new_contents: String) {
-    *self.text.borrow_mut() = new_contents;
+    self.copy(new_contents);
   }
 }
 
@@ -141,6 +191,18 @@ struct Shared {
   /// other
   /// control (a select popup, a dialog) does not clear focus tracking.
   input_control_id: Cell<Option<EmbedderControlId>>,
+  /// The open `<select>`. Dropping it answers with the selection unchanged.
+  select: RefCell<Option<SelectElement>>,
+  select_changed: Cell<bool>,
+  clipboard: Rc<Clipboard>,
+}
+
+impl Shared {
+  fn set_select(&self, select: Option<SelectElement>) {
+    // Not dropped while borrowed
+    let _old = self.select.replace(select);
+    self.select_changed.set(true);
+  }
 }
 
 impl WebViewDelegate for Shared {
@@ -191,16 +253,23 @@ impl WebViewDelegate for Shared {
     _webview: WebView,
     embedder_control: EmbedderControl,
   ) {
-    if let EmbedderControl::InputMethod(_) = embedder_control {
-      self.input_control_id.set(Some(embedder_control.id()));
-      self.input_focused.set(true);
+    match embedder_control {
+      EmbedderControl::InputMethod(input) => {
+        self.input_control_id.set(Some(input.id()));
+        self.input_focused.set(true);
+        let kind = input.input_method_type();
+        let password = matches!(kind, InputMethodType::Password);
+        self.clipboard.in_password.set(password);
+      }
+      EmbedderControl::SelectElement(select) => self.set_select(Some(select)),
+      // Every other control (dialogs, pickers) drops here and auto-answers.
+      _ => {}
     }
-    // Every other control (dialogs, selects, pickers) drops here and
-    // auto-answers.
   }
 
-  // servo/webview_delegate.rs:1059 — called when a control goes away. Only the
-  // input-method control we recorded means the editable element lost focus.
+  // servo/webview_delegate.rs:1059 — called when a control goes away. Of the
+  // input-method controls, only the one we recorded means the editable element
+  // lost focus.
   fn hide_embedder_control(
     &self,
     _webview: WebView,
@@ -209,6 +278,11 @@ impl WebViewDelegate for Shared {
     if self.input_control_id.get() == Some(control_id) {
       self.input_control_id.set(None);
       self.input_focused.set(false);
+      self.clipboard.in_password.set(false);
+    }
+    let open = self.select.borrow().as_ref().map(SelectElement::id);
+    if open == Some(control_id) {
+      self.set_select(None);
     }
   }
 }
@@ -231,6 +305,10 @@ pub struct ServoHost {
   back: Vec<u8>,
   mouse_pos: Cell<DevicePoint>,
   zoom: Cell<f32>,
+  /// The page's last button or key event was a button.
+  clicked: Cell<bool>,
+  /// Where a script asks for a real click; see `activate_link_hint`.
+  pending_click: Rc<Cell<Option<DevicePoint>>>,
   pending_link_hints: Rc<RefCell<Option<Vec<String>>>>,
 }
 
@@ -271,6 +349,8 @@ impl ServoHost {
       dom_webgl2_enabled: false,
       media_glvideo_enabled: false,
       accessibility_enabled: true,
+      // For "copy" buttons; `Clipboard` decides what pages get.
+      dom_async_clipboard_enabled: true,
       ..Default::default()
     };
 
@@ -289,9 +369,12 @@ impl ServoHost {
       .build();
     // NOTE: do NOT call servo.setup_logging(); env_logger handles logging.
 
-    let shared = Rc::new(Shared::default());
-    let parsed_url = Url::parse(url)?;
     let clipboard = Rc::new(Clipboard::default());
+    let shared = Rc::new(Shared {
+      clipboard: clipboard.clone(),
+      ..Shared::default()
+    });
+    let parsed_url = Url::parse(url)?;
     let user_content = Rc::new(UserContentManager::new(&servo));
     user_content
       .add_script(Rc::new(UserScript::new(BLANK_TARGET_JS.to_string(), None)));
@@ -314,6 +397,8 @@ impl ServoHost {
       back: Vec::new(),
       mouse_pos: Cell::new(DevicePoint::zero()),
       zoom: Cell::new(1.0),
+      clicked: Cell::new(false),
+      pending_click: Rc::new(Cell::new(None)),
       pending_link_hints: Rc::new(RefCell::new(None)),
     })
   }
@@ -348,6 +433,10 @@ impl ServoHost {
   pub fn spin(&self) {
     self.waker.reset();
     self.servo.spin_event_loop();
+    if let Some(point) = self.pending_click.take() {
+      self.send_mouse(point.x, point.y, Some(MouseButton::Left), true);
+      self.send_mouse(point.x, point.y, Some(MouseButton::Left), false);
+    }
   }
 
   /// True if Servo has a frame for `render()` to paint.
@@ -524,6 +613,15 @@ impl ServoHost {
     modifiers: Modifiers,
     repeat: bool,
   ) -> InputEventId {
+    if state == KeyState::Down {
+      let now = Some(Instant::now());
+      self.clicked.set(false);
+      self.clipboard.user_input.set(now);
+      let command = Modifiers::CONTROL | Modifiers::META;
+      if code == Code::KeyV && modifiers.intersects(command) {
+        self.clipboard.paste_key.set(now);
+      }
+    }
     let event = KeyboardEvent::new_without_event(
       state,
       key,
@@ -554,10 +652,73 @@ impl ServoHost {
 
   /// Paste `text` into the focused element, as one paste event.
   pub fn paste(&self, text: &str) {
-    *self.clipboard.terminal_paste.borrow_mut() = Some(text.to_string());
+    *self.clipboard.terminal_paste.borrow_mut() =
+      Some((text.to_string(), Instant::now()));
     self
       .webview
       .notify_input_event(InputEvent::EditingAction(EditingActionEvent::Paste));
+  }
+
+  /// Copy the text selected on the page or, without a selection, the page's
+  /// address. It arrives through `take_copied`.
+  pub fn copy_selection_or_url(&self) {
+    let clipboard = self.clipboard.clone();
+    let url = self.url();
+    self.evaluate_javascript("String(getSelection() || '')", move |value| {
+      let text = match value {
+        Ok(JSValue::String(text)) if !text.trim().is_empty() => Some(text),
+        _ => url.map(String::from),
+      };
+      if let Some(text) = text {
+        clipboard.user_input.set(Some(Instant::now()));
+        clipboard.copy(text);
+      }
+    });
+  }
+
+  /// Text to put on the system clipboard, once.
+  pub fn take_copied(&self) -> Option<String> {
+    self.clipboard.copied.borrow_mut().take()
+  }
+
+  /// True if a `<select>` opened or closed since the last call.
+  pub fn take_select_changed(&self) -> bool {
+    self.shared.select_changed.take()
+  }
+
+  /// The `<select>` that is open, if any.
+  pub fn open_select(&self) -> Option<SelectRequest> {
+    let select = self.shared.select.borrow();
+    let select = select.as_ref()?;
+    // Servo gives the element's box in CSS pixels of its own frame, which is
+    // the wrong place inside an iframe. The click that opened it is not.
+    let zoom = self.zoom.get();
+    let b = select.position().to_f32();
+    let mut anchor =
+      [b.min.x, b.min.y, b.max.x, b.max.y].map(|side| side * zoom);
+    let p = self.mouse_pos.get();
+    let hit = (anchor[0]..=anchor[2]).contains(&p.x)
+      && (anchor[1]..=anchor[3]).contains(&p.y);
+    if self.clicked.get() && !hit {
+      anchor = [p.x, p.y, p.x, p.y];
+    }
+    Some(SelectRequest {
+      options: select.options().to_vec(),
+      selected: select.selected_options(),
+      multiple: select.allow_select_multiple(),
+      anchor,
+    })
+  }
+
+  /// Close the open `<select>` with these options selected, or None to leave
+  /// it as it was.
+  pub fn finish_select(&self, selected: Option<Vec<usize>>) {
+    if let Some(mut select) = self.shared.select.take()
+      && let Some(selected) = selected
+    {
+      select.select(selected);
+      select.submit();
+    }
   }
 
   /// Focus the first visible text field. The result becomes Some(whether there
@@ -609,6 +770,8 @@ impl ServoHost {
         .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(point)));
     }
     if let Some(button) = button {
+      self.clicked.set(true);
+      self.clipboard.user_input.set(Some(Instant::now()));
       let action = if down {
         MouseButtonAction::Down
       } else {
@@ -806,7 +969,8 @@ impl ServoHost {
 
   /// Activate a link hint by key, triggering a click or focus on the matching
   /// element. The result becomes Some(whether that focused a text field) once
-  /// the page has run the script.
+  /// the page has run the script, and stays None for a `<select>`, which opens
+  /// only on a real click.
   pub fn activate_link_hint(&self, key: &str) -> Rc<Cell<Option<bool>>> {
     *self.pending_link_hints.borrow_mut() = None;
     let clean_key = key.replace('\\', "\\\\").replace('"', "\\\"");
@@ -814,19 +978,39 @@ impl ServoHost {
       r#"
             (() => {{
               const el = window.__sergho_hints ? window.__sergho_hints['{clean_key}'] : null;
-              if (el) {{
+              let click = null;
+              if (el && el.localName === 'select') {{
+                const r = el.getBoundingClientRect();
+                const x = Math.max(r.left, 0) + Math.min(r.right, innerWidth);
+                const y = Math.max(r.top, 0) + Math.min(r.bottom, innerHeight);
+                click = [x, y].map(v => v / 2 * devicePixelRatio).join();
+              }} else if (el) {{
                 el.click();
                 if (el.focus) el.focus();
               }}
               document.querySelectorAll('.__sergho_hint_badge').forEach(e => e.remove());
               delete window.__sergho_hints;
               window.requestAnimationFrame(() => {{}});
+              if (click) return click;
               return !!el && el === document.activeElement
                 && el.matches('input, textarea');
             }})()
             "#
     );
-    let focused = self.evaluate_flag(&script);
+    // Follow-ups such as a "copy" button count as the user's doing.
+    self.clipboard.user_input.set(Some(Instant::now()));
+    let focused = Rc::new(Cell::new(None));
+    let result = focused.clone();
+    let click = self.pending_click.clone();
+    self.evaluate_javascript(script, move |value| match value {
+      Ok(JSValue::String(at)) => {
+        let mut at = at.split(',').filter_map(|v| v.parse().ok());
+        if let (Some(x), Some(y)) = (at.next(), at.next()) {
+          click.set(Some(DevicePoint::new(x, y)));
+        }
+      }
+      value => result.set(Some(matches!(value, Ok(JSValue::Boolean(true))))),
+    });
     self.nudge_frame();
     focused
   }
@@ -866,7 +1050,7 @@ fn flip_rows(pixels: &mut [u8], stride: usize) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::time::{Duration, Instant};
+  use std::time::Duration;
 
   #[test]
   fn test_flip_rows() {
@@ -877,6 +1061,38 @@ mod tests {
     flip_rows(&mut even, 2);
     assert_eq!(even, [2, 2, 1, 1]);
     flip_rows(&mut [], 0);
+  }
+
+  #[test]
+  fn test_clipboard_needs_the_user() {
+    let c = Clipboard::default();
+    c.copy("sneaky".to_string());
+    assert_eq!(c.copied.take(), None, "no key or click came first");
+    assert_eq!(c.take_paste(), None, "nor a paste");
+
+    c.user_input.set(Some(Instant::now()));
+    c.copy("wanted".to_string());
+    assert_eq!(c.copied.take().as_deref(), Some("wanted"));
+
+    c.paste_key.set(Some(Instant::now()));
+    assert_eq!(c.take_paste().as_deref(), Some("wanted"));
+    assert_eq!(c.take_paste(), None, "one read for each paste");
+    let paste = ("from the terminal".to_string(), Instant::now());
+    c.terminal_paste.replace(Some(paste));
+    assert_eq!(c.take_paste().as_deref(), Some("from the terminal"));
+
+    c.in_password.set(true);
+    c.copy("hunter2".to_string());
+    assert_eq!(c.copied.take(), None);
+    assert_eq!(*c.text.borrow(), "wanted");
+    c.in_password.set(false);
+
+    if let Some(old) = Instant::now().checked_sub(CLIPBOARD_WINDOW) {
+      c.user_input.set(Some(old));
+      c.paste_key.set(Some(old));
+      c.copy("late".to_string());
+      assert_eq!((c.copied.take(), c.take_paste()), (None, None));
+    }
   }
 
   #[test]

@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::thread;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
   DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
@@ -153,6 +155,13 @@ impl Session {
       let mut out = &self.shared.tty;
       let _ = write!(out, "\x1b]22;{name}\x1b\\");
     }
+  }
+
+  /// Put text on the system clipboard (OSC 52). Terminals may refuse without
+  /// saying so.
+  pub fn write_clipboard(&self, text: &str) -> io::Result<()> {
+    let sequence = format!("\x1b]52;c;{}\x1b\\", B64.encode(text));
+    (&self.shared.tty).write_all(sequence.as_bytes())
   }
 
   /// Restore the terminal and fds 1 and 2.

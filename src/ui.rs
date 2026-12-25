@@ -4,9 +4,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 use servo::LoadStatus;
 
+use crate::menu::SelectMenu;
 use crate::term::render::PageRenderer;
 
 // The n.e. palette: the dark variant of https://neutral.engineering.
@@ -29,6 +30,8 @@ pub enum AppMode {
   Normal,
   Command,
   Hints,
+  /// The menu of a `<select>` is open.
+  Select,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -154,6 +157,8 @@ pub struct UiState {
   pub prompt: CommandPrompt,
   pub hint_input: String,
   pub active_hints: Vec<String>,
+  /// Set exactly while `mode` is `Select`.
+  pub menu: Option<SelectMenu>,
   pub status_msg: Option<(String, Instant)>,
   pub url: String,
   /// The address the user asked for, until Servo gets there.
@@ -172,6 +177,7 @@ impl UiState {
       prompt: CommandPrompt::new(),
       hint_input: String::new(),
       active_hints: Vec::new(),
+      menu: None,
       status_msg: None,
       url: url.to_string(),
       loading_url: None,
@@ -199,6 +205,19 @@ impl UiState {
     self.prompt.set(&url);
     self.mode = AppMode::Command;
     self.dirty = true;
+  }
+
+  pub fn open_menu(&mut self, menu: SelectMenu) {
+    self.reset_hints();
+    self.mode = AppMode::Select;
+    self.menu = Some(menu);
+  }
+
+  pub fn close_menu(&mut self) {
+    if self.menu.take().is_some() {
+      self.mode = AppMode::Normal;
+      self.dirty = true;
+    }
   }
 
   /// Leave hints mode, if in it, and forget the hints.
@@ -257,6 +276,9 @@ pub fn draw_ui<R: PageRenderer>(
 
   // 2. Page Area (Rows 2..N-1)
   renderer.draw(f.buffer_mut(), page_area);
+  if let Some(menu) = &state.menu {
+    draw_menu(f, menu);
+  }
 
   // 3. Status Bar / Command Prompt (Row N)
   match state.mode {
@@ -298,6 +320,34 @@ pub fn draw_ui<R: PageRenderer>(
       let line = Line::from(vec![mode_badge, Span::raw(" "), hints_span]);
       f.render_widget(Paragraph::new(line).style(bar()), status_area);
     }
+    AppMode::Select => {
+      let mode_badge = Span::styled(
+        " SELECT ",
+        Style::default()
+          .fg(INK)
+          .bg(GOLD)
+          .add_modifier(Modifier::BOLD),
+      );
+      let mut line = vec![mode_badge];
+      if let Some(menu) = &state.menu {
+        let (at, count) = menu.position();
+        line.push(Span::raw(format!("  {at}/{count} ")));
+        // Also here, for terminals that keep the page image above the menu
+        line.push(Span::raw(menu.rows[menu.cursor].label.trim_start()));
+        line.push(Span::styled(
+          if menu.multiple {
+            "  [j/k] move [Space] toggle [Enter] done [Esc] cancel"
+          } else {
+            "  [j/k] move [Enter] choose [Esc] cancel"
+          },
+          Style::default().fg(MUTED),
+        ));
+      }
+      f.render_widget(
+        Paragraph::new(Line::from(line)).style(bar()),
+        status_area,
+      );
+    }
     AppMode::Normal => {
       let (mode_badge, default_hints) = if state.has_input_focus {
         (
@@ -323,7 +373,7 @@ pub fn draw_ui<R: PageRenderer>(
               .add_modifier(Modifier::BOLD),
           ),
           Span::styled(
-            " [o] open [O] edit [f] hints [r] reload [H/L] back/fwd [j/k] scroll [i] input [+/-] zoom [q] quit",
+            " [o] open [O] edit [f] hints [r] reload [H/L] back/fwd [j/k] scroll [i] input [y] copy [+/-] zoom [q] quit",
             Style::default().fg(MUTED),
           ),
         )
@@ -353,6 +403,31 @@ pub fn draw_ui<R: PageRenderer>(
   }
 
   page_area
+}
+
+/// Draw the menu over the page's cells.
+fn draw_menu(f: &mut Frame, menu: &SelectMenu) {
+  let area = menu.area.intersection(f.area());
+  // Also takes back cells that the renderer told ratatui to skip.
+  f.render_widget(Clear, area);
+  let rows = menu.rows.iter().enumerate().skip(menu.top);
+  let lines: Vec<Line> = rows
+    .take(usize::from(area.height))
+    .map(|(index, row)| {
+      let style = if index == menu.cursor {
+        Style::default().fg(INK).bg(GOLD)
+      } else if row.id.is_none() {
+        bar().fg(GOLD)
+      } else if row.enabled {
+        bar()
+      } else {
+        bar().fg(MUTED)
+      };
+      let mark = if menu.is_chosen(row) { '*' } else { ' ' };
+      Line::from(format!("{mark} {}", row.label)).style(style)
+    })
+    .collect();
+  f.render_widget(Paragraph::new(lines).style(bar()), area);
 }
 
 #[cfg(test)]
@@ -487,5 +562,39 @@ mod tests {
     s.mode = AppMode::Hints;
     let buf = draw(&s);
     assert_eq!((buf[(1, last)].fg, buf[(1, last)].bg), (INK, GOLD));
+  }
+
+  #[test]
+  fn test_menu_covers_the_page() {
+    let option = |id, label: &str| {
+      servo::SelectElementOptionOrOptgroup::Option(servo::SelectElementOption {
+        id,
+        label: label.to_string(),
+        is_disabled: false,
+      })
+    };
+    let request = crate::menu::SelectRequest {
+      options: vec![option(0, "Red"), option(1, "Green")],
+      selected: vec![1],
+      multiple: false,
+      anchor: [20.0, 0.0, 30.0, 20.0],
+    };
+    let page = Rect::new(0, 1, 120, 4);
+    let mut s = UiState::new("https://neutral.engineering/");
+    s.open_menu(SelectMenu::new(request, page, (10, 20)).unwrap());
+    let buf = draw(&s);
+    let text = |y| (2..11).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    assert_eq!(
+      (text(2).as_str(), text(3).as_str()),
+      ("  Red    ", "* Green  ")
+    );
+    assert_eq!((buf[(4, 2)].bg, buf[(4, 3)].bg), (INK, GOLD));
+    assert_eq!(
+      buf[(1, 2)].bg,
+      Color::Reset,
+      "the page beside it is untouched"
+    );
+    s.close_menu();
+    assert_eq!(s.mode, AppMode::Normal);
   }
 }

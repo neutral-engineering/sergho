@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SERGHO-SELECT-READY</title>
+</head>
+<body>
+<select id="fruit">
+<option value="apple">Apple</option>
+<option value="pear" disabled>Pear</option>
+<option value="plum">Plum</option>
+</select>
+<button id="copy">copy</button>
+<script>
+// A choice puts its value in the title, which sergho shows.
+fruit.addEventListener('change', () => { document.title = `[${fruit.value}]`; });
+
+const copyText = text => navigator.clipboard.writeText(text);
+copyText('without being asked');
+copy.addEventListener('click', () => copyText('from the button'));
+</script>
+</body>
+</html>

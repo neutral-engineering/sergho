@@ -13,6 +13,7 @@ use servo::{
 };
 use url::Url;
 
+use crate::menu::SelectMenu;
 use crate::servo_host::ServoHost;
 use crate::ui::{AppMode, UiState};
 
@@ -89,7 +90,7 @@ impl InputState {
   /// binding, so typing "oquit" fast would quit.
   fn must_hold(&self, ui: &UiState) -> bool {
     match ui.mode {
-      AppMode::Command => false,
+      AppMode::Command | AppMode::Select => false,
       AppMode::Hints => ui.active_hints.is_empty(),
       AppMode::Normal => {
         self.focus_wait.is_some()
@@ -107,6 +108,41 @@ fn leave_hints(host: &ServoHost, ui: &mut UiState, input: &mut InputState) {
   host.clear_link_hints();
   ui.reset_hints();
   input.held.clear();
+}
+
+/// Close the menu, answering the page with the choice or leaving it unchanged.
+fn finish_menu(host: &ServoHost, ui: &mut UiState, choose: bool) {
+  let result = ui.menu.as_ref().filter(|_| choose).map(|m| m.result());
+  host.finish_select(result);
+  ui.close_menu();
+}
+
+/// Close the menu, if open, because the page under it is changing.
+pub fn cancel_menu(host: &ServoHost, ui: &mut UiState) {
+  if ui.menu.is_some() {
+    finish_menu(host, ui, false);
+  }
+}
+
+/// Show or remove the menu after a `<select>` opened or closed.
+pub fn select_changed(
+  host: &ServoHost,
+  ui: &mut UiState,
+  page_area: Rect,
+  cell_px: (u32, u32),
+) {
+  ui.close_menu();
+  let Some(request) = host.open_select() else {
+    return;
+  };
+  // Do not pull the prompt away from someone typing in it.
+  let menu = (ui.mode != AppMode::Command)
+    .then(|| SelectMenu::new(request, page_area, cell_px))
+    .flatten();
+  match menu {
+    Some(menu) => ui.open_menu(menu),
+    None => host.finish_select(None),
+  }
 }
 
 /// Show the link hints the page answered with.
@@ -237,6 +273,10 @@ pub fn handle_key_event(
       leave_hints(host, ui, input);
       return Ok(AppAction::Continue);
     }
+    if ui.mode == AppMode::Select {
+      cancel_menu(host, ui);
+      return Ok(AppAction::Continue);
+    }
     return Ok(AppAction::Quit);
   }
 
@@ -258,7 +298,75 @@ fn dispatch_key(
   match ui.mode {
     AppMode::Command => handle_command_key(event, host, ui),
     AppMode::Hints => handle_hints_key(event, host, ui, input),
+    AppMode::Select => {
+      handle_select_key(event, host, ui);
+      Ok(AppAction::Continue)
+    }
     AppMode::Normal => handle_normal_key(event, host, ui, input),
+  }
+}
+
+fn handle_select_key(event: KeyEvent, host: &ServoHost, ui: &mut UiState) {
+  let Some(menu) = &mut ui.menu else {
+    return;
+  };
+  if event.kind == KeyEventKind::Release
+    || event
+      .modifiers
+      .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+  {
+    return;
+  }
+  ui.dirty = true;
+  let page = menu.area.height as isize;
+  match event.code {
+    KeyCode::Down | KeyCode::Char('j') => menu.move_by(1),
+    KeyCode::Up | KeyCode::Char('k') => menu.move_by(-1),
+    KeyCode::PageDown => menu.move_by(page),
+    KeyCode::PageUp => menu.move_by(-page),
+    KeyCode::Home => menu.move_by(isize::MIN),
+    KeyCode::End => menu.move_by(isize::MAX),
+    KeyCode::Char(' ') if menu.multiple => menu.toggle(),
+    // A held key must not choose from the menu it opened.
+    KeyCode::Enter | KeyCode::Char(' ')
+      if event.kind == KeyEventKind::Press =>
+    {
+      finish_menu(host, ui, true)
+    }
+    KeyCode::Esc => finish_menu(host, ui, false),
+    KeyCode::Char(c) => menu.jump_to(c),
+    _ => {}
+  }
+}
+
+fn handle_menu_mouse(event: MouseEvent, host: &ServoHost, ui: &mut UiState) {
+  let Some(menu) = &mut ui.menu else {
+    return;
+  };
+  let before = (menu.cursor, menu.top);
+  match event.kind {
+    MouseEventKind::Moved => {
+      menu.point_at(event.column, event.row);
+    }
+    MouseEventKind::ScrollDown => menu.move_by(1),
+    MouseEventKind::ScrollUp => menu.move_by(-1),
+    MouseEventKind::Down(_) => {
+      if !menu.area.contains((event.column, event.row).into()) {
+        finish_menu(host, ui, false);
+      } else if menu.point_at(event.column, event.row) {
+        if menu.multiple {
+          menu.toggle();
+          ui.dirty = true;
+        } else {
+          finish_menu(host, ui, true);
+        }
+      }
+      return;
+    }
+    _ => {}
+  }
+  if (menu.cursor, menu.top) != before {
+    ui.dirty = true;
   }
 }
 
@@ -475,6 +583,7 @@ fn is_bound(code: KeyCode) -> bool {
       | KeyCode::Char('o')
       | KeyCode::Char('O')
       | KeyCode::Char('r')
+      | KeyCode::Char('y')
       | KeyCode::Char('H')
       | KeyCode::Char('L')
       | KeyCode::Char('+')
@@ -506,7 +615,11 @@ pub fn resolve_pending(
       // What was typed since was meant for the field.
       input.held.clear();
     }
-    if no_field || host.has_input_focus() || now >= wait.deadline {
+    if no_field
+      || host.has_input_focus()
+      || ui.mode == AppMode::Select
+      || now >= wait.deadline
+    {
       input.focus_wait = None;
     }
   }
@@ -567,6 +680,7 @@ fn run_binding(
       host.reload();
       ui.set_status("Reloading");
     }
+    KeyCode::Char('y') => host.copy_selection_or_url(),
     KeyCode::Char('H') => {
       let went = host.go_back();
       ui.set_status(if went {
@@ -643,6 +757,11 @@ pub fn handle_mouse_event(
     }
   }
 
+  if ui.mode == AppMode::Select {
+    handle_menu_mouse(event, host, ui);
+    return;
+  }
+
   if page_area.contains((event.column, event.row).into()) {
     match event.kind {
       MouseEventKind::Moved | MouseEventKind::Drag(_) => {
@@ -655,9 +774,8 @@ pub fn handle_mouse_event(
         host.send_mouse(px_x, px_y, Some(map_button(btn)), true);
         input.page_button = Some(btn);
       }
-      MouseEventKind::Up(btn) => {
-        host.send_mouse(px_x, px_y, Some(map_button(btn)), false);
-      }
+      // Pressed somewhere else, such as in the menu
+      MouseEventKind::Up(_) => {}
       // Scrolling acts on whatever is under the pointer, so move it first.
       MouseEventKind::ScrollDown => {
         host.send_mouse(px_x, px_y, None, false);
@@ -722,6 +840,7 @@ pub fn handle_paste(text: &str, host: &ServoHost, ui: &mut UiState) {
       ui.dirty = true;
     }
     AppMode::Normal | AppMode::Hints => host.paste(text),
+    AppMode::Select => {}
   }
 }
 

@@ -12,8 +12,8 @@ use ratatui::layout::Rect;
 
 use crate::GraphicsMode;
 use crate::input::{
-  AppAction, InputState, handle_key_event, handle_mouse_event, handle_paste,
-  hints_arrived, replay_held, resolve_pending,
+  AppAction, InputState, cancel_menu, handle_key_event, handle_mouse_event,
+  handle_paste, hints_arrived, replay_held, resolve_pending, select_changed,
 };
 use crate::servo_host::{ServoHost, Wake};
 use crate::term::Session;
@@ -45,6 +45,9 @@ const UNWATCHED_INPUT_WAIT: Duration = Duration::from_millis(8);
 
 /// Most terminal events handled before Servo gets a turn.
 const MAX_EVENTS_PER_TURN: usize = 256;
+
+/// Largest text to send to the system clipboard.
+const MAX_COPY_BYTES: usize = 1 << 20;
 
 /// How long a new window size has to hold before the page is laid out again.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -144,6 +147,9 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
   // crossterm reads /dev/tty when stdin is not a terminal.
   let stdin_is_tty = io::stdin().is_terminal();
   let mut input_stalled = false;
+  // An image placed directly would cover the menu, so frames wait for it to
+  // close.
+  let mut frames_held = false;
 
   // Initial draw of the chrome
   draw_chrome(&mut terminal, &mut ui, &renderer)?;
@@ -156,7 +162,7 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
     // Sleep until the terminal, Servo or a deadline of ours needs attention
     let now = Instant::now();
     let deadline = [
-      host.frame_ready().then(|| last_paint + frame_interval),
+      (host.frame_ready() && !frames_held).then(|| last_paint + frame_interval),
       input.next_deadline(),
       pending_resize.map(|(_, _, deadline)| deadline),
     ]
@@ -249,6 +255,7 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
       && Instant::now() >= deadline
     {
       pending_resize = None;
+      cancel_menu(&host, &mut ui);
       cols = new_cols;
       total_rows = new_rows;
       page_rows = total_rows.saturating_sub(2).max(1);
@@ -267,6 +274,10 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
 
     // Spin Servo once
     host.spin();
+
+    if host.take_select_changed() {
+      select_changed(&host, &mut ui, page_area, (cell_w, cell_h));
+    }
 
     // Process any link hints arrived from Servo
     if let Some(hints) = host.take_link_hints() {
@@ -291,6 +302,15 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
       break;
     }
 
+    if let Some(text) = host.take_copied() {
+      if text.len() > MAX_COPY_BYTES {
+        ui.set_status("Too much text to copy");
+      } else {
+        session.write_clipboard(&text)?;
+        ui.set_status(copied_message(&text));
+      }
+    }
+
     // Update pointer shape via OSC 22
     session.set_cursor_shape(host.cursor());
 
@@ -299,6 +319,7 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
     if let Some(url) = host.url()
       && ui.url != url.as_str()
     {
+      cancel_menu(&host, &mut ui);
       ui.url = url.into();
       ui.loading_url = None;
       ui.dirty = true;
@@ -322,9 +343,23 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
       ui.dirty = true;
     }
 
+    let held = placement == Placement::Direct && ui.menu.is_some();
+    if frames_held
+      && !held
+      && let Some(frame) = host.frame()
+      && (frame.width(), frame.height()) == (px_w, px_h)
+    {
+      // Put the page back where the menu was
+      renderer.submit(frame)?;
+    }
+    frames_held = held;
+
     // Paint and submit at most at the requested FPS
     let now = Instant::now();
-    if host.frame_ready() && now.duration_since(last_paint) >= frame_interval {
+    if !frames_held
+      && host.frame_ready()
+      && now.duration_since(last_paint) >= frame_interval
+    {
       last_paint = now;
       if host.render()
         && let Some(frame) = host.frame()
@@ -375,6 +410,17 @@ pub fn run(url: &str, fps: u32, graphics: GraphicsMode) -> anyhow::Result<()> {
   }
 
   Ok(())
+}
+
+/// Shows what was copied: pages can copy too, and not always what they say.
+fn copied_message(text: &str) -> String {
+  const SHOWN: usize = 60;
+  let mut words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+  if let Some((end, _)) = words.char_indices().nth(SHOWN) {
+    words.truncate(end);
+    words.push('…');
+  }
+  format!("Copied: {words}")
 }
 
 /// Draw the URL bar and the status line in one synchronized update.
@@ -454,7 +500,14 @@ fn apply_action(
 
 #[cfg(test)]
 mod tests {
-  use super::cell_size_fits;
+  use super::{cell_size_fits, copied_message};
+
+  #[test]
+  fn test_copied_message_is_short_and_on_one_line() {
+    assert_eq!(copied_message(" a\n b "), "Copied: a b");
+    let long = copied_message(&"é".repeat(5000));
+    assert_eq!(long.chars().count(), "Copied: ".len() + 61);
+  }
 
   #[test]
   fn test_font_size_change_is_noticed() {

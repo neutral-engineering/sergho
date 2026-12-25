@@ -506,6 +506,62 @@ fn keys_typed_ahead_reach_what_they_were_meant_for() {
   assert!(run.status.success(), "sergho exited with {}", run.status);
 }
 
+/// The text of every OSC 52 write to the system clipboard.
+fn copied(screen: &Screen) -> Vec<String> {
+  let start = b"\x1b]52;c;";
+  let mut rest = &screen.bytes[..];
+  let mut texts = Vec::new();
+  while let Some(at) = find(rest, start) {
+    rest = &rest[at + start.len()..];
+    let Some(end) = find(rest, b"\x1b\\") else {
+      break;
+    };
+    texts.push(String::from_utf8(B64.decode(&rest[..end]).unwrap()).unwrap());
+  }
+  texts
+}
+
+#[test]
+fn select_menu_and_clipboard() {
+  let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+  let mut sergho = Sergho::spawn("select.html", false);
+  sergho.wait_until("the fixture's title and a page frame", |s| {
+    find(&s.bytes, b"SERGHO-SELECT-READY").is_some() && s.frames.len() >= 2
+  });
+  let select_open = |s: &Screen| {
+    rfind(&s.bytes, b" SELECT ").is_some_and(|at| {
+      rfind(&s.bytes, b"NORMAL").is_some_and(|normal| normal < at)
+    })
+  };
+
+  // A hint opens the first select. "Pear" is disabled, so `j` skips it.
+  sergho.send(b"fa");
+  sergho.wait_until("the menu", select_open);
+  sergho.send(b"j\r");
+  sergho.wait_until("the choice", |s| find(&s.bytes, b"[plum]").is_some());
+
+  // Escape leaves the selection alone; a second change event would show.
+  sergho.wait_until("normal mode", |s| !select_open(s));
+  sergho.send(b"fa");
+  sergho.wait_until("the menu again", select_open);
+  sergho.send(b"k\x1b");
+  sergho.wait_until("normal mode again", |s| !select_open(s));
+
+  // The page tried to copy without being asked to; the button may.
+  sergho.send(b"fs");
+  sergho.wait_until("the button's copy", |s| !copied(s).is_empty());
+  sergho.send(b"y");
+  sergho.wait_until("the copied address", |s| copied(s).len() >= 2);
+  sergho.send(b"q");
+  let run = sergho.finish();
+  assert!(run.status.success(), "sergho exited with {}", run.status);
+  let copied = copied(&run.screen);
+  assert_eq!(copied[0], "from the button");
+  assert!(copied[1].ends_with("/select.html"), "{copied:?}");
+  assert_eq!(copied.len(), 2, "{copied:?}");
+  assert!(find(&run.screen.bytes, b"[apple]").is_none());
+}
+
 #[test]
 fn hangup_removes_frame_files() {
   let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

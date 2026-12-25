@@ -158,6 +158,7 @@ runs, so a site with its own `j`/`k` shortcuts keeps them.
 | `Esc` | leave a text field |
 | `H` / `L` | back / forward |
 | `r` | reload |
+| `y` | copy the page's selected text, or its address if nothing is selected |
 | `j` / `k` | scroll down / up |
 | `gg` / `G` | top / bottom of the page |
 | `+` / `-` | zoom in / out |
@@ -174,6 +175,19 @@ The URL prompt takes the usual editing keys: `Ctrl+A` / `Ctrl+E` to jump to the
 start / end, `Ctrl+W` to delete a word, `Ctrl+U` / `Ctrl+K` to delete to the
 start / end. Links that ask for a new tab open in the current page.
 
+A drop-down opens as a menu in the terminal: `j` / `k` or the arrows move,
+another letter jumps to the next option that starts with it, `Enter` or a click
+chooses, `Esc` cancels. Where several options can be chosen, `Space` toggles
+one and `Enter` is done.
+
+## clipboard
+
+`y`, `Ctrl+X` in a text field and a page's own "copy" buttons write to the
+system clipboard through the terminal (OSC 52, which Ghostty allows by
+default). Pages can only do so within five seconds of a key press or click, the
+status line shows what was copied, and password fields are never copied from.
+Pages can read the clipboard only when you paste.
+
 ## screenshots
 
 ```sh
@@ -189,7 +203,7 @@ quick way to check that Servo and Mesa work on your machine.
 - saved history, bookmarks and settings (the sqlite part of the goal)
 - a cell-based renderer for tmux and for terminals without kitty graphics
 - other terminals: wezterm uses an experimental direct-placement path, and `--graphics direct` or `kitty` will try any terminal; all of them need kitty graphics with shared-memory transfer
-- copying to the system clipboard
+- selecting page text with the mouse or keyboard
 - find in page, downloads, a reader mode
 
 # process

@@ -9,6 +9,7 @@ use dpi::PhysicalSize;
 
 mod app;
 mod input;
+mod menu;
 mod servo_host;
 mod term;
 mod ui;
